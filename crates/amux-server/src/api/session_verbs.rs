@@ -6654,6 +6654,38 @@ fn strip_provider_yolo_flags(flags: &str) -> String {
         .join(" ")
 }
 
+/// AMUX_CLI_SANDBOX=enforce on a Codex lane (cli_sandbox.rs): drop every flag
+/// that would pick Codex's legacy sandbox (which disables the permission
+/// profile) or turn the sandbox off, with the value it takes. Flags that do
+/// not parse are dropped whole: the lane then starts with amux's defaults
+/// rather than with an override nobody can see.
+pub(crate) fn strip_codex_sandbox_overrides(flags: &str) -> String {
+    if flags.trim().is_empty() {
+        return String::new();
+    }
+    let Ok(tokens) = split_flags(flags) else {
+        tracing::warn!(cc_flags = %flags, verdict = "codex_flags_unparsed_dropped",
+            "codex flags did not parse; dropped under AMUX_CLI_SANDBOX=enforce");
+        return String::new();
+    };
+    let takes_value = |t: &str| matches!(t, "-s" | "--sandbox" | "--add-dir" | "-c" | "--config");
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        let v = if takes_value(t) { tokens.get(i + 1).map(String::as_str) } else { None };
+        let inline = t.strip_prefix("-c=").or_else(|| t.strip_prefix("--config="));
+        let drop = super::cli_sandbox::is_codex_sandbox_override(t, v)
+            || inline.is_some_and(|kv| super::cli_sandbox::is_codex_sandbox_override("-c", Some(kv)));
+        let width = if v.is_some() { 2 } else { 1 };
+        if !drop {
+            out.extend(tokens[i..i + width].iter().map(String::as_str));
+        }
+        i += width;
+    }
+    out.iter().map(|t| sh_quote(t)).collect::<Vec<_>>().join(" ")
+}
+
 /// Standing order (Ethan 2026-08-11: "whenever idle, take care of any
 /// non-terminal board task"): the board-drive continue-nudge is ON by
 /// DEFAULT OFF. CC_AUTO_CONTINUE=1 opts a lane in. Ethan, 2026-09-24:
@@ -7508,6 +7540,15 @@ mod opencode_provider_tests {
             crate::opencode::DEFAULT_MODEL
         );
         assert_eq!(crate::opencode::DEFAULT_MODEL, "opencode/deepseek-v4.1-flash-free");
+    }
+
+    #[test]
+    fn codex_enforce_strips_every_legacy_sandbox_and_bypass_flag() {
+        let out = super::strip_codex_sandbox_overrides(
+            "--model gpt-5.5 --dangerously-bypass-approvals-and-sandbox -s danger-full-access --add-dir / \
+             -c sandbox_workspace_write.network_access=true -c model_reasoning_effort=low --config=sandbox_mode=x --full-auto");
+        assert_eq!(out, "--model gpt-5.5 -c model_reasoning_effort=low");
+        assert_eq!(super::strip_codex_sandbox_overrides(""), "");
     }
 
     #[test]
@@ -17301,8 +17342,15 @@ pub(crate) async fn start_session(
     // The CLI's own sandbox, written from the worker's capabilities (governance
     // PR 16, cli_sandbox.rs). Configuration, not a prompt, so isolated workers
     // get it too (A9); empty unless AMUX_CLI_SANDBOX=enforce on a Claude lane.
-    let sandbox_opts = super::cli_sandbox::launch_opts(
-        &home(), name, &provider, std::path::Path::new(&work_dir));
+    // Codex-binary lanes (codex, ollama) get a Codex permission profile in
+    // their own arm below, once their git write dirs are known.
+    let codex_lane = matches!(provider.as_str(), "codex" | "ollama");
+    let enforce_sandbox = super::cli_sandbox::mode() == super::cli_sandbox::Mode::Enforce;
+    let sandbox_opts = if codex_lane {
+        String::new()
+    } else {
+        super::cli_sandbox::launch_opts(&home(), name, &provider, std::path::Path::new(&work_dir))
+    };
     // The model an opencode worker was created with, lifted OUT of the flags
     // before they become argv: the TUI rejects `--model` (usage + exit 1,
     // measured 2026-10-27) and would never start. It is re-attached to the
@@ -17325,10 +17373,24 @@ pub(crate) async fn start_session(
             if codex_yolo {
                 codex_flags = strip_provider_yolo_flags(&codex_flags);
             }
+            // AMUX_CLI_SANDBOX=enforce: the lane runs under its permission
+            // profile (cli_sandbox.rs). Yolo, the container fallback and any
+            // flag that picks the legacy sandbox are dropped: a profile is
+            // ignored whenever `--sandbox` is passed, and the bypass flag has
+            // no sandbox at all. If Codex's sandbox cannot start, its commands
+            // fail; that is the fail-closed outcome, never the bypass.
+            let codex_extra = if enforce_sandbox {
+                codex_flags = strip_codex_sandbox_overrides(&codex_flags);
+                strip_codex_sandbox_overrides(extra_flags)
+            } else {
+                extra_flags.to_string()
+            };
+            let extra_flags = codex_extra.as_str();
             // Inside a container where Codex's own OS sandbox cannot start,
             // `--sandbox workspace-write` fails every command, even `pwd`, so
             // the container is the boundary instead.
-            let codex_yolo = codex_yolo || codex_container_sandbox_fallback(base_bin).await;
+            let codex_yolo = !enforce_sandbox
+                && (codex_yolo || codex_container_sandbox_fallback(base_bin).await);
             // An unattended worker must reach its composer without stopping at
             // Codex's optional npm upgrade picker. This is a per-process
             // override, so we do not change the owner's global Codex settings.
@@ -17349,22 +17411,35 @@ pub(crate) async fn start_session(
                     " -a never"
                 };
             }
-            if !codex_yolo
+            if !enforce_sandbox
+                && !codex_yolo
                 && !opts.contains("--dangerously-bypass")
                 && !opts.contains("--sandbox")
                 && !opts.contains("-s ")
             {
                 opts += " --sandbox workspace-write";
             }
-            codex_allow_sandbox_network(&mut opts);
-            let logs = logs_dir().to_string_lossy().into_owned();
-            if !isolated && !opts.contains(&logs) {
-                opts += &format!(" --add-dir {}", sh_quote(&logs));
+            if !enforce_sandbox {
+                codex_allow_sandbox_network(&mut opts);
             }
-            for path in codex_repository_write_dirs(&work_dir).await {
-                let path = path.to_string_lossy();
-                if !opts.contains(path.as_ref()) {
-                    opts += &format!(" --add-dir {}", sh_quote(&path));
+            let mut write_dirs: Vec<PathBuf> = Vec::new();
+            if !isolated {
+                write_dirs.push(logs_dir());
+            }
+            write_dirs.extend(codex_repository_write_dirs(&work_dir).await);
+            if enforce_sandbox {
+                // The same folders, as `write` rules of the profile (`--add-dir`
+                // belongs to the legacy sandbox).
+                opts += &super::cli_sandbox::launch_opts_codex(
+                    &home(), name, std::path::Path::new(&work_dir), &write_dirs);
+            } else {
+                let _ = super::cli_sandbox::launch_opts_codex(
+                    &home(), name, std::path::Path::new(&work_dir), &write_dirs);
+                for path in &write_dirs {
+                    let path = path.to_string_lossy();
+                    if !opts.contains(path.as_ref()) {
+                        opts += &format!(" --add-dir {}", sh_quote(&path));
+                    }
                 }
             }
             opts += &rules_opts;
@@ -17498,7 +17573,8 @@ pub(crate) async fn start_session(
                     "ollama worker carries a --model in CC_FLAGS (inert; model comes from CC_MODEL) — explicit-flags or pre-fix mis-wire, see AMUX-3182"
                 );
             }
-            let ollama_yolo = PROVIDER_YOLO_FLAGS.iter().any(|f| flags.contains(f));
+            // Enforce mode: same profile as a codex lane, never the bypass.
+            let ollama_yolo = !enforce_sandbox && PROVIDER_YOLO_FLAGS.iter().any(|f| flags.contains(f));
             // The same divergence one field over (AMUX-4785). `ollama_yolo`
             // above matches ALL THREE spellings, so a worker carrying claude's
             // or gemini's yolo flag still launches with codex's — right
@@ -17534,7 +17610,11 @@ pub(crate) async fn start_session(
             // Default codex sandbox is read-only; explicitly opt into workspace-write
             // so file editing actually works (matches the codex arm's same logic at
             // line ~4867; without this flag writes are OS-sandboxed away).
-            if !ollama_yolo
+            if enforce_sandbox {
+                let write_dirs = codex_repository_write_dirs(&work_dir).await;
+                opts += &super::cli_sandbox::launch_opts_codex(
+                    &home(), name, std::path::Path::new(&work_dir), &write_dirs);
+            } else if !ollama_yolo
                 && !opts.contains("--dangerously-bypass")
                 && !opts.contains("--sandbox")
                 && !opts.contains("-s ")
