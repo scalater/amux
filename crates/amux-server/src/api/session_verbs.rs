@@ -53800,6 +53800,12 @@ mod composer_state_tests {
         let busy = idle.replacen("\u{1b}[1m\u{203a}", "• Working (3s • esc to interrupt)\n\u{1b}[1m\u{203a}", 1);
         assert_eq!(crate::backend::adapter::codex_pane_generation_state(&busy), Some(true));
         assert!(!pane_is_at_boundary(&busy));
+        // The warnings notice alone under the bar (painted at start) is still Codex.
+        let lines: Vec<&str> = idle.lines().collect();
+        let warn_only = format!("{}\n  \u{26a0} 1 warning \u{b7} f2 to view", lines[..lines.len() - 1].join("\n"));
+        assert_eq!(crate::backend::adapter::codex_pane_generation_state(&warn_only), Some(false), "{warn_only}");
+        let warn_busy = warn_only.replacen("\u{1b}[1m\u{203a}", "• Working (3s • esc to interrupt)\n\u{1b}[1m\u{203a}", 1);
+        assert_eq!(crate::backend::adapter::codex_pane_generation_state(&warn_busy), Some(true));
         // Only that leading hint is accepted: other prose before `? for shortcuts` still refuses.
         let foreign = idle.replace("for agents", "for something else");
         assert_eq!(crate::backend::adapter::codex_pane_generation_state(&foreign), None);

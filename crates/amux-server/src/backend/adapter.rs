@@ -1265,6 +1265,12 @@ fn codex_footer_hint_row(line: &str) -> bool {
         Some(rest) => rest.trim_start().trim_start_matches('\u{b7}').trim_start().to_string(),
         None => low,
     };
+    // The same release also paints the warnings notice ALONE under the bar
+    // (`⚠ 1 warning · f2 to view`) in frames without the hints, e.g. right
+    // after start (measured 2026-11-30, codex-cli 0.172.0).
+    if low.starts_with('\u{26a0}') && low.contains("f2 to view") {
+        return true;
+    }
     if !low.starts_with("? for shortcuts") {
         return false;
     }
