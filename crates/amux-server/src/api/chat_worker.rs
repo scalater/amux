@@ -763,7 +763,9 @@ fn turn_args(provider: &str, flags: &str, cc_model: &str, conv: &str, fresh: boo
     if provider == "codex" {
         let mut a: Vec<String> = vec!["exec".into(), "--json".into(), "--skip-git-repo-check".into()];
         a.extend(["--model".into(), model.unwrap_or_else(|| super::session_verbs::default_model_for_provider("codex"))]);
-        if flags.contains("--dangerously-bypass-approvals-and-sandbox") || flags.contains("--yolo") {
+        // AMUX_CLI_SANDBOX=enforce never runs a Codex turn without its sandbox.
+        let enforce = super::cli_sandbox::mode() == super::cli_sandbox::Mode::Enforce;
+        if !enforce && (flags.contains("--dangerously-bypass-approvals-and-sandbox") || flags.contains("--yolo")) {
             a.push("--dangerously-bypass-approvals-and-sandbox".into());
         }
         if !conv.is_empty() {
