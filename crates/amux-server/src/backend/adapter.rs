@@ -1252,8 +1252,25 @@ fn codex_model_bar(line: &str) -> bool {
 /// optionally followed by a warnings notice such as `⚠ 2 warnings · f2 to
 /// view`. Anchored at the start of the row so prose that merely mentions
 /// shortcuts does not qualify.
+///
+/// Codex 0.172 puts its agents hint FIRST: `← for agents · ? for shortcuts
+/// ⚠ 1 warning · f2 to view`. Without this the idle frame read as "not Codex"
+/// (codex_footer_unrecognized), the worker's status stayed `unknown`, and a
+/// message sent right after start sat in the queue until something else
+/// moved the pane (measured 2026-11-30, codex-cli 0.172.0, ~4.5 min). Only
+/// that exact leading hint is skipped; the anchor on `? for shortcuts` stays.
 fn codex_footer_hint_row(line: &str) -> bool {
     let low = line.trim().to_ascii_lowercase();
+    let low = match low.strip_prefix("\u{2190} for agents") {
+        Some(rest) => rest.trim_start().trim_start_matches('\u{b7}').trim_start().to_string(),
+        None => low,
+    };
+    // The same release also paints the warnings notice ALONE under the bar
+    // (`⚠ 1 warning · f2 to view`) in frames without the hints, e.g. right
+    // after start (measured 2026-11-30, codex-cli 0.172.0).
+    if low.starts_with('\u{26a0}') && low.contains("f2 to view") {
+        return true;
+    }
     if !low.starts_with("? for shortcuts") {
         return false;
     }

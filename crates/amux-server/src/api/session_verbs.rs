@@ -53781,6 +53781,37 @@ mod composer_state_tests {
     }
 
     #[test]
+    fn codex_0172_agents_hint_footer_is_still_a_boundary() {
+        // codex-cli 0.172.0 (CT 142, 2026-11-30): the hint row under the model
+        // bar starts with `← for agents · ? for shortcuts`. The reader refused
+        // it as footer drift, the idle worker's agent state stayed `unknown`,
+        // and a message sent right after start waited ~4.5 min in the queue.
+        let idle = include_str!("../../tests/fixtures/boundary/codex-0.172-agents-footer.txt");
+        assert_eq!(
+            crate::backend::adapter::codex_pane_generation_state(idle),
+            Some(false),
+            "a Codex 0.172 frame must be read as Codex, idle"
+        );
+        assert!(pane_is_at_boundary(idle));
+        assert_eq!(composer_state(idle).typed(), None);
+        assert!(fresh_boot_frame(idle, "", false));
+        assert!(!boot_delivery_held(idle, "", true, false, false, false));
+        // A live turn on the same footer is not a boundary.
+        let busy = idle.replacen("\u{1b}[1m\u{203a}", "• Working (3s • esc to interrupt)\n\u{1b}[1m\u{203a}", 1);
+        assert_eq!(crate::backend::adapter::codex_pane_generation_state(&busy), Some(true));
+        assert!(!pane_is_at_boundary(&busy));
+        // The warnings notice alone under the bar (painted at start) is still Codex.
+        let lines: Vec<&str> = idle.lines().collect();
+        let warn_only = format!("{}\n  \u{26a0} 1 warning \u{b7} f2 to view", lines[..lines.len() - 1].join("\n"));
+        assert_eq!(crate::backend::adapter::codex_pane_generation_state(&warn_only), Some(false), "{warn_only}");
+        let warn_busy = warn_only.replacen("\u{1b}[1m\u{203a}", "• Working (3s • esc to interrupt)\n\u{1b}[1m\u{203a}", 1);
+        assert_eq!(crate::backend::adapter::codex_pane_generation_state(&warn_busy), Some(true));
+        // Only that leading hint is accepted: other prose before `? for shortcuts` still refuses.
+        let foreign = idle.replace("for agents", "for something else");
+        assert_eq!(crate::backend::adapter::codex_pane_generation_state(&foreign), None);
+    }
+
+    #[test]
     fn codex_0163_hint_row_under_the_model_bar_is_still_a_boundary() {
         // C6-2 (amux Cloud round 2, 2026-10-18): Codex 0.163 paints
         // `? for shortcuts ... ⚠ 2 warnings · f2 to view` BELOW the model bar.
