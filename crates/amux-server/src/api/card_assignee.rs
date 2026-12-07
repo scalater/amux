@@ -497,22 +497,22 @@ mod tests {
         let c = conn();
         member(&c, "ana@example.test");
         member(&c, "ben@example.test");
-        member(&c, "ana@example.test");
+        member(&c, "cleo@example.test");
         card(&c, "C-1", Some("member:ana@example.test"));
-        let err = hand_over(&c, "C-1", "ana@example.test", &as_member("ben@example.test"), 1)
+        let err = hand_over(&c, "C-1", "cleo@example.test", &as_member("ben@example.test"), 1)
             .unwrap_err();
         assert!(matches!(err, HandoverError::Refused(Refusal::NotAllowed)));
         let anon = Caller { person: None, admin: false };
         assert!(matches!(
-            hand_over(&c, "C-1", "ana@example.test", &anon, 1).unwrap_err(),
+            hand_over(&c, "C-1", "cleo@example.test", &anon, 1).unwrap_err(),
             HandoverError::Refused(Refusal::NotAllowed)
         ));
         let admin = Caller {
             person: Some("member:ben@example.test".into()),
             admin: true,
         };
-        let h = hand_over(&c, "C-1", "member:Ana@Example.test", &admin, 2).unwrap();
-        assert_eq!(h.to, "member:ana@example.test");
+        let h = hand_over(&c, "C-1", "member:Cleo@Example.test", &admin, 2).unwrap();
+        assert_eq!(h.to, "member:cleo@example.test");
         assert_eq!(h.by, "member:ben@example.test");
     }
 
