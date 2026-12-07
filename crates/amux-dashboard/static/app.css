@@ -11393,3 +11393,4 @@ body.intent-simple .tab-bar-outer { padding-top: env(safe-area-inset-top); }
 .dict-context { width: 100%; margin-top: var(--space-1-5); }
 .dict-set-actions { display: flex; justify-content: flex-end; margin-top: var(--space-1-5); }
 .dict-set-gap { margin-top: var(--space-3); }
+.board-card-waits{display:inline-block;margin-left:4px;padding:0 6px;border-radius:8px;font-size:11px;line-height:16px;background:var(--warn-bg,rgba(234,179,8,.15));color:var(--warn-fg,#a16207);white-space:nowrap;max-width:14em;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}

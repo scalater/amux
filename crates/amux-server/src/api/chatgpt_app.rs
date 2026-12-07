@@ -1165,6 +1165,10 @@ pub(crate) fn tool_defs() -> Value {
          "inputSchema": {"type": "object", "properties": {
             "session": {"type": "string", "description": "Only cards owned by this worker"},
             "status": {"type": "string", "enum": ["backlog", "todo", "doing", "done", "verified"]},
+            "mine": {"type": "boolean", "description": "Only cards I asked for or follow"},
+            "person": {"type": "string", "description": "Only cards this person asked for or follows (an email, or me)"},
+            "waiting_on_me": {"type": "boolean", "description": "Only needs-you cards that wait on my answer"},
+            "blocked": {"type": "boolean", "description": "Only cards that wait on someone or something; each says what"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 200}}},
          "annotations": ro},
         {"name": "add_card", "title": "Add a board card",
@@ -1374,7 +1378,19 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             let sess = s("session");
             let status = s("status");
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
-            let path = if sess.is_empty() { "/api/board?all=1".to_string() } else { format!("/api/board?session={}", enc(&sess)) };
+            let mut path = if sess.is_empty() { "/api/board?all=1".to_string() } else { format!("/api/board?session={}", enc(&sess)) };
+            // FHL-788C: the "my work" filters. "Me" is whoever this grant acts
+            // as (the member's own session, or the owner); there is no
+            // parameter to name someone else as "me".
+            for flag in ["mine", "waiting_on_me", "blocked"] {
+                if args.get(flag).and_then(Value::as_bool) == Some(true) {
+                    path.push_str(&format!("&{flag}=1"));
+                }
+            }
+            let person = s("person");
+            if !person.is_empty() {
+                path.push_str(&format!("&person={}", enc(&person)));
+            }
             let (code, v) = local(state, who, g, reqwest::Method::GET, &path, None).await;
             if code != 200 {
                 return tool_result(json!({"status": code, "response": v}), true);
@@ -1391,7 +1407,8 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
                 })
                 .take(limit)
                 .map(|c| json!({"id": c.get("id"), "title": c.get("title"), "status": c.get("status"),
-                    "session": c.get("session"), "updated": c.get("updated"), "desc_head": c.get("desc_head")}))
+                    "session": c.get("session"), "updated": c.get("updated"), "desc_head": c.get("desc_head"),
+                    "requester": c.get("requester"), "assignee": c.get("assignee"), "waits_on": c.get("waits_on")}))
                 .collect();
             tool_result(json!({"count": rows.len(), "population": "live cards (not archived; finished cards only when status asks)", "cards": rows}), false)
         }
