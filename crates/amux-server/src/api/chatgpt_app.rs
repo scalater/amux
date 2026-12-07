@@ -1136,7 +1136,7 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Value {
 // ---------------------------------------------------------------------------
 
 fn write_tool(name: &str) -> bool {
-    matches!(name, "message_worker" | "add_card" | "update_card_status")
+    matches!(name, "message_worker" | "add_card" | "update_card_status" | "answer_card")
 }
 
 pub(crate) fn tool_defs() -> Value {
@@ -1183,6 +1183,11 @@ pub(crate) fn tool_defs() -> Value {
          "inputSchema": {"type": "object", "required": ["id", "status"], "properties": {
             "id": {"type": "string"}, "status": {"type": "string", "enum": ["backlog", "todo", "doing", "done"]},
             "evidence": {"type": "string", "maxLength": 4000}}},
+         "annotations": rw},
+        {"name": "answer_card", "title": "Answer a needs-you card",
+         "description": "Answer the question a needs-you card asks. The answer is recorded on the card as yours (the person who approved this connection) and the card goes back to the queue (todo, or backlog when todo is full) so its worker picks it up.",
+         "inputSchema": {"type": "object", "required": ["id", "answer"], "properties": {
+            "id": {"type": "string"}, "answer": {"type": "string", "minLength": 1, "maxLength": 8000}}},
          "annotations": rw},
     ])
 }
@@ -1452,8 +1457,66 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             let landed = now_status.as_str() == Some(st.as_str());
             tool_result(json!({"status": code, "requested": st, "board_now_says": now_status, "landed": landed}), !landed)
         }
+        "answer_card" => {
+            let (id, answer) = (s("id"), s("answer"));
+            if !valid_card_id(&id) || answer.is_empty() {
+                return tool_err("id and a non-empty answer are required");
+            }
+            let (code, before) = local(state, who, g, reqwest::Method::GET, &format!("/api/board/{id}"), None).await;
+            if code != 200 {
+                return tool_result(json!({"status": code, "response": before}), true);
+            }
+            if before.get("status").and_then(Value::as_str) != Some("needsyou") {
+                return tool_result(json!({"error": "card_not_waiting", "id": id,
+                    "board_now_says": before.get("status").cloned().unwrap_or(Value::Null),
+                    "meaning": "this card is not waiting on an answer; nothing was written"}), true);
+            }
+            let path = format!("/api/board/{id}");
+            let mut body = answer_patch(member, g, &answer, "todo");
+            let (mut code, mut v) = local(state, who, g, reqwest::Method::PATCH, &path, Some(body.clone())).await;
+            // A full todo queue is not a refusal of the answer: park it in
+            // backlog, as the dashboard does, so the answer still lands.
+            if code == 409 && v.get("code").and_then(Value::as_str) == Some("todo_wip_limit_reached") {
+                body["status"] = json!("backlog");
+                (code, v) = local(state, who, g, reqwest::Method::PATCH, &path, Some(body.clone())).await;
+            }
+            if !(200..300).contains(&code) {
+                return tool_result(json!({"status": code, "refused_by_board": v}), true);
+            }
+            // Read back: a 2xx is not proof the answer landed.
+            let (_, after) = local(state, who, g, reqwest::Method::GET, &path, None).await;
+            let now_status = after.get("status").cloned().unwrap_or(Value::Null);
+            let landed = now_status.as_str() != Some("needsyou");
+            tool_result(json!({"status": code, "answered_by": answered_by(member), "board_now_says": now_status, "landed": landed}), !landed)
+        }
         other => tool_err(&format!("unknown tool {other}")),
     }
+}
+
+/// A board card id as the tools accept it.
+fn valid_card_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Who an answer is recorded as: the member the grant belongs to, or the
+/// owner. Taken from the grant, never from a tool argument (FHL-788D).
+fn answered_by(member: Option<&str>) -> String {
+    match member {
+        Some(email) => format!("member:{email}"),
+        None => super::card_requester::owner_label(),
+    }
+}
+
+/// The PATCH that records an answer on a needs-you card and puts it back in
+/// the queue. Pure so the test pins who the answer is recorded as.
+fn answer_patch(member: Option<&str>, grant: &str, answer: &str, status: &str) -> Value {
+    let by = answered_by(member);
+    let text: String = answer.chars().take(8000).collect();
+    json!({
+        "desc_append": format!("Answer from {by} (via the MCP connection, grant {grant}):\n{text}"),
+        "status": status,
+        "authorized_by": format!("{by} (answer_card)"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1788,7 +1851,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "amux");
         let (_, _, tl) = call(&a, rpc("tools/list", Some(at))).await;
         let names: Vec<&str> = tl["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_workers", "read_worker", "message_worker", "list_board", "add_card", "update_card_status"]);
+        assert_eq!(names, ["list_workers", "read_worker", "message_worker", "list_board", "add_card", "update_card_status", "answer_card"]);
         for t in tl["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["annotations"]["destructiveHint"], false, "no destructive tool ships");
             assert_eq!(t["annotations"]["readOnlyHint"], !write_tool(t["name"].as_str().unwrap()));
@@ -2135,5 +2198,56 @@ mod tests {
         assert!(!same_device_callback("http://evil.io/cb"));
         assert!(!same_device_callback("https://localhost/cb"));
         assert!(!same_device_callback("http://user@localhost/cb"));
+    }
+}
+
+#[cfg(test)]
+mod answer_card_tests {
+    //! FHL-788D: per-person MCP. The person behind a member grant is taken from
+    //! the grant (bound at OAuth approval to the member's SSO session), never
+    //! from a tool argument.
+    use super::*;
+
+    /// S2: an answer is recorded as the member the grant belongs to, and the
+    /// card goes back to the queue.
+    #[test]
+    fn an_answer_is_recorded_as_the_member_of_the_grant() {
+        let p = answer_patch(Some("ana@example.test"), "g-1", "Use the yearly plan.", "todo");
+        assert_eq!(p["status"], "todo");
+        assert_eq!(p["authorized_by"], "member:ana@example.test (answer_card)");
+        let note = p["desc_append"].as_str().unwrap();
+        assert!(note.starts_with("Answer from member:ana@example.test"), "{note}");
+        assert!(note.ends_with("Use the yearly plan."), "{note}");
+    }
+
+    #[test]
+    fn an_owner_grant_answers_as_the_owner() {
+        let p = answer_patch(None, "g-2", "ok", "backlog");
+        assert_eq!(p["authorized_by"], format!("{} (answer_card)", super::super::card_requester::owner_label()));
+        assert_eq!(p["status"], "backlog");
+    }
+
+    /// S3: no tool takes an identity. Who acts is the grant, so a member's
+    /// connection cannot act as another member by naming them.
+    #[test]
+    fn no_tool_takes_an_identity_parameter() {
+        let defs = tool_defs();
+        for t in defs.as_array().unwrap() {
+            let props = t["inputSchema"]["properties"].as_object().cloned().unwrap_or_default();
+            for forbidden in ["member", "email", "as", "actor", "requester", "on_behalf_of", "authorized_by", "user"] {
+                assert!(!props.contains_key(forbidden), "{} takes {forbidden}", t["name"]);
+            }
+        }
+        let answer = defs.as_array().unwrap().iter().find(|t| t["name"] == "answer_card").expect("answer_card listed");
+        assert_eq!(answer["inputSchema"]["required"], json!(["id", "answer"]));
+        assert!(write_tool("answer_card"), "answering writes, so it needs amux:write");
+    }
+
+    #[test]
+    fn card_ids_are_checked_before_any_call() {
+        assert!(valid_card_id("FHL-801"));
+        assert!(!valid_card_id(""));
+        assert!(!valid_card_id("../org/members"));
+        assert!(!valid_card_id("A-1?status=done"));
     }
 }
