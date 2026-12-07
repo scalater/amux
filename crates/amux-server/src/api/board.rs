@@ -91,6 +91,7 @@ pub fn routes() -> Router<AppState> {
         // before the /{id} wildcard like clear-done.
         .route("/lease-next", post(lease_next_item))
         .route("/{id}", get(get_item).patch(patch_item_route).delete(delete_item))
+        .route("/{id}/assignee", post(assign_item))
         .route("/{id}/archive", post(archive_item))
         .route("/{id}/restore", post(restore_item))
         // The inverse of DELETE (AF-922) — see undelete_item's own doc comment.
@@ -4902,10 +4903,12 @@ pub async fn list_board(
             Default::default()
         };
         phases.sessions_ms = mark.elapsed().as_millis() as u64;
-        Ok((kept, term_total, term_kept, working, attempt_nums, phases))
+        // FHL-788B: who asked for each card and who follows it, one query.
+        let people = super::card_assignee::people_by_card(&conn)?;
+        Ok((kept, term_total, term_kept, working, attempt_nums, phases, people))
     })
     .await;
-    let (kept, term_total, term_kept, working, attempt_nums, mut phases) = match joined {
+    let (kept, term_total, term_kept, working, attempt_nums, mut phases, people) = match joined {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
@@ -4997,6 +5000,9 @@ pub async fn list_board(
             if let (Some(n), Some(lease)) = (attempt_nums.get(&r.id), v.get_mut("lease")) {
                 lease["attempt"] = json!(n);
             }
+            let (requester, assignee) = people.get(&r.id).cloned().unwrap_or_default();
+            v["requester"] = json!(requester);
+            v["assignee"] = json!(assignee);
             v
         })
         .collect();
@@ -7191,7 +7197,9 @@ pub async fn get_item(
             "verify_kind": c.kind, "deploy_check": c.deploy_check, "amended": c.amended, "sha": c.sha,
         }));
         let requester = super::card_requester::read(&conn, &row.id)?;
-        Ok(Some((row, children, messages, artifacts, asset_links, gate_requirements, verification, (attempts, contract, requester))))
+        let assignee = super::card_assignee::read(&conn, &row.id)?;
+        let assignments = super::card_assignee::history(&conn, &row.id)?;
+        Ok(Some((row, children, messages, artifacts, asset_links, gate_requirements, verification, (attempts, contract, requester, assignee, assignments))))
     })
     .await;
     match joined {
@@ -7203,7 +7211,7 @@ pub async fn get_item(
             asset_links,
             gate_requirements,
             verification,
-            (attempts, contract, requester),
+            (attempts, contract, requester, assignee, assignments),
         )))) => {
             // Weak ETag for read-modify-write callers (AMUX-1711 parity).
             let mut headers = HeaderMap::new();
@@ -7214,6 +7222,8 @@ pub async fn get_item(
             body["children"] = json!(children);
             body["messages"] = json!(messages);
             body["requester"] = json!(requester);
+            body["assignee"] = json!(assignee);
+            body["assignments"] = json!(assignments);
             // Owner notes on the ask that is open now: what any answer to it
             // must carry (gs12 review finding 2).
             if bs::parse_status(&row.status) == Some(TaskStatus::NeedsYou) {
@@ -18149,6 +18159,113 @@ pub async fn delete_item(
     }
 }
 
+// ---- POST /api/board/{id}/assignee (FHL-788B) ------------------------------
+
+/// Hand a card to another member of the cell: `{"assignee": "<email>"}`.
+///
+/// Allowed for the card's current assignee or a cell admin (the owner, or a
+/// member the owner made admin). The new assignee must be a member of this
+/// cell who was not offboarded. Each change is kept in the card's assignment
+/// history and log; the requester never changes (see `card_assignee`).
+async fn assign_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(to) = body.get("assignee").and_then(Value::as_str).map(str::to_string) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "assignee_invalid", "message": "body needs {\"assignee\": \"<email>\"}"})),
+        )
+            .into_response();
+    };
+    let caller = assignee_caller(&headers);
+    enum Out {
+        Refused(super::card_assignee::Refusal),
+        Done(Value),
+    }
+    let slot: Arc<Mutex<Option<Out>>> = Arc::new(Mutex::new(None));
+    let slot_w = slot.clone();
+    let id_w = id.clone();
+    let write = state
+        .store
+        .write_async(move |conn| {
+            let now = now_secs();
+            let h = match super::card_assignee::hand_over(conn, &id_w, &to, &caller, now) {
+                Ok(h) => h,
+                Err(super::card_assignee::HandoverError::Refused(r)) => {
+                    return finish(&slot_w, Out::Refused(r), no_write());
+                }
+                Err(super::card_assignee::HandoverError::Db(e)) => return Err(e),
+            };
+            let history = super::card_assignee::history(conn, &id_w)?;
+            let reply = json!({
+                "ok": true, "id": id_w, "assignee": h.to, "changed": h.changed,
+                "assignments": history,
+            });
+            if !h.changed {
+                return finish(&slot_w, Out::Done(reply), no_write());
+            }
+            let Some(row) = bs::get_issue(conn, &id_w)? else {
+                return finish(&slot_w, Out::Refused(super::card_assignee::Refusal::NotFound), no_write());
+            };
+            let mut logged = row.clone();
+            logged.log = Some(bs::append_log(
+                logged.log.as_deref(),
+                &hhmm(),
+                &super::card_assignee::log_line(&h),
+            ));
+            logged.rev = row.rev + 1;
+            logged.version = row.version + 1;
+            logged.updated = now;
+            bs::save_patched(conn, &mut logged)?;
+            tracing::info!(card = %id_w, verdict = "card_assignee_changed", from = ?h.from, to = %h.to,
+                by = %h.by, "a card was handed to another member");
+            let event = ev_snap(&logged, MutationKind::Updated);
+            finish(&slot_w, Out::Done(reply), WriteOutcome { applied: true, events: vec![event] })
+        })
+        .await;
+    let reply = match write {
+        Ok(r) => r,
+        Err(e) => return internal(e),
+    };
+    let outcome = slot.lock().expect("outcome slot poisoned").take();
+    match outcome {
+        None => internal("assign produced no outcome"),
+        Some(Out::Refused(r)) => {
+            let status = match r {
+                super::card_assignee::Refusal::NotFound => StatusCode::NOT_FOUND,
+                super::card_assignee::Refusal::NotAllowed => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            tracing::info!(card = %id, verdict = "card_assignee_refused", reason = r.code(),
+                "a card hand-over was refused");
+            (status, Json(json!({"ok": false, "error": r.code(), "message": r.message()}))).into_response()
+        }
+        Some(Out::Done(mut body)) => {
+            body["global_rev"] = json!(reply.rev.0);
+            (StatusCode::OK, Json(body)).into_response()
+        }
+    }
+}
+
+/// Who is asking for a hand-over, from what the server verified on the request.
+fn assignee_caller(headers: &HeaderMap) -> super::card_assignee::Caller {
+    use super::human_proof::Proven;
+    match super::human_proof::proven(headers) {
+        Some(Proven::Owner) => super::card_assignee::Caller {
+            person: Some(super::card_requester::owner_label()),
+            admin: true,
+        },
+        Some(Proven::Member(m)) => super::card_assignee::Caller {
+            person: super::card_assignee::normalize_person(&m),
+            admin: super::org::local_member_is_admin(headers),
+        },
+        Some(Proven::Policy(_)) | None => super::card_assignee::Caller { person: None, admin: false },
+    }
+}
+
 /// POST /api/board/{id}/undelete (AF-922). The sanctioned inverse of DELETE.
 ///
 /// Before this existed, a mistaken DELETE -- fat-fingered, or a create that
@@ -20923,5 +21040,126 @@ mod changes_param_tests {
             unknown_changes_params(&q(&["session", "since_h", "limit"])).as_deref(),
             Some("session,since_h")
         );
+    }
+}
+
+#[cfg(test)]
+mod card_assignee_route_tests {
+    //! FHL-788B through the HTTP handlers: hand-over, detail and list.
+    use super::*;
+    use axum::body::to_bytes;
+
+    fn fixture() -> (AppState, crate::db::SharedStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(crate::db::Store::open(&dir.path().join("assignee.db")).expect("open store"));
+        crate::test_tempdirs::keep(dir);
+        let state = AppState {
+            store: store.clone(),
+            started: std::time::Instant::now(),
+            build_hash: "assignee-test".into(),
+            auth_token: None,
+            reconciled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        (state, store)
+    }
+
+    fn seed(store: &crate::db::SharedStore) {
+        store
+            .write(|conn| {
+                for email in ["ana@example.test", "ben@example.test"] {
+                    conn.execute(
+                        "INSERT INTO org_members (id, email, name, role, joined_at) VALUES (?1, ?1, ?1, 'member', 1)",
+                        rusqlite::params![email],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO issues (id, title, status, created, updated) VALUES ('T-1','card','todo',1,1)",
+                    [],
+                )?;
+                conn.execute("UPDATE issues SET requester = 'member:ana@example.test' WHERE id = 'T-1'", [])?;
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .expect("seed");
+    }
+
+    async fn json_of(r: Response) -> (StatusCode, Value) {
+        let status = r.status();
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn assign(state: &AppState, headers: HeaderMap, to: &str) -> (StatusCode, Value) {
+        json_of(assign_item(State(state.clone()), Path("T-1".into()), headers, Json(json!({"assignee": to}))).await).await
+    }
+
+    #[tokio::test]
+    async fn the_assignee_hands_over_and_the_card_shows_it() {
+        let (state, store) = fixture();
+        seed(&store);
+        let ana = crate::api::org::test_member_headers("ana@example.test", false);
+        let (status, body) = assign(&state, ana, "ben@example.test").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["assignee"], "member:ben@example.test");
+        assert_eq!(body["assignments"][0]["from"], "member:ana@example.test");
+        assert_eq!(body["assignments"][0]["by"], "member:ana@example.test");
+
+        // Detail: requester stays, assignee and history are there.
+        let (_, detail) = json_of(
+            get_item(State(state.clone()), Path("T-1".into()), HeaderMap::new()).await,
+        )
+        .await;
+        assert_eq!(detail["requester"], "member:ana@example.test");
+        assert_eq!(detail["assignee"], "member:ben@example.test");
+        assert_eq!(detail["assignments"].as_array().map(Vec::len), Some(1));
+        assert!(detail["log"].as_str().unwrap_or("").contains("assigned to member:ben@example.test"));
+
+        // S5 (data half): the list row carries the assignee the card face shows.
+        let (_, list) = json_of(
+            list_board(
+                State(state.clone()),
+                HeaderMap::new(),
+                axum::extract::RawQuery(None),
+                Query(serde_json::from_value(json!({})).unwrap()),
+            )
+            .await,
+        )
+        .await;
+        let row = list.as_array().unwrap().iter().find(|r| r["id"] == "T-1").expect("card listed");
+        assert_eq!(row["assignee"], "member:ben@example.test");
+        assert_eq!(row["requester"], "member:ana@example.test");
+    }
+
+    #[tokio::test]
+    async fn refusals_answer_with_a_code_and_change_nothing() {
+        let (state, store) = fixture();
+        seed(&store);
+        let ben = crate::api::org::test_member_headers("ben@example.test", false);
+        let (status, body) = assign(&state, ben, "ben@example.test").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "assignee_change_not_allowed");
+
+        let ana = crate::api::org::test_member_headers("ana@example.test", false);
+        let (status, body) = assign(&state, ana.clone(), "stranger@example.test").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"], "assignee_not_a_member");
+
+        let (status, _) = assign(&state, HeaderMap::new(), "ben@example.test").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an unproven caller hands nothing over");
+
+        let conn = store.read().unwrap();
+        assert_eq!(
+            crate::api::card_assignee::read(&conn, "T-1").unwrap().as_deref(),
+            Some("member:ana@example.test")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cell_admin_hands_over_a_card_they_do_not_follow() {
+        let (state, store) = fixture();
+        seed(&store);
+        let admin = crate::api::org::test_member_headers("ben@example.test", true);
+        let (status, body) = assign(&state, admin, "ben@example.test").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["assignee"], "member:ben@example.test");
     }
 }

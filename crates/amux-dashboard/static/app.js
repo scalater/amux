@@ -26553,7 +26553,7 @@ async function _apprReject(id, btn, opts) {
 /// under a half-typed correction would throw the edit away, which is the worst
 /// possible failure on this surface.
 function _apprBeacon(action, id, shown) {
-  try { fetch(API + '/api/client-debug', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+  try { fetch(API + '/api/client-debug', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ kind: 'email-approval', action, approval_id: id, shown_chars: shown, ver: APP_VER }) }).catch(() => {}); } catch (e) {}
 }
 
@@ -52093,6 +52093,10 @@ function _issueRowHTML(item, opts) {
     '</div>';
 }
 
+// FHL-788B: people on cards are `member:<email>` or the owner label.
+function _personFull(p) { return String(p || '').replace(/^member:/, ''); }
+function _personShort(p) { const f = _personFull(p); const at = f.indexOf('@'); return at > 0 ? f.slice(0, at) : f; }
+
 function _renderBoardCard(item) {
   const groups = item.tags || [];
   // desc_head is the same first-line derivation, computed server-side, and it
@@ -52162,6 +52166,7 @@ function _renderBoardCard(item) {
   h += '<div class="board-card-footer">';
   if (boardViewMode !== 'worker' && item.session) h += '<span class="board-card-session" data-session="' + esc(item.session) + '">' + (_liveNow ? '<span class="board-live-dot"></span>' : '') + _hlSearch(esc(item.session), _bq) + '</span>';
   if (item.shepherd) h += '<span class="board-card-shepherd" data-session="' + esc(item.shepherd) + '" title="Shepherd: watching this for the owner. NOT accountable for executing it.">&#x1F441; watched by ' + _hlSearch(esc(item.shepherd), _bq) + '</span>';
+  if (item.assignee) h += '<span class="board-card-assignee" data-assignee="' + esc(item.assignee) + '" title="Assignee: ' + esc(_personFull(item.assignee)) + ' follows this card">' + _hlSearch(esc(_personShort(item.assignee)), _bq) + '</span>';
   groups.forEach(function(t) { h += '<span class="board-card-tag" data-tag="' + esc(t) + '">' + _hlSearch(esc(t), _bq) + '</span>'; });
   if (item.due) { const today = new Date().toISOString().slice(0,10); const overdue = item.due < today && item.status !== 'done'; h += '<span class="board-card-time" style="' + (overdue ? 'color:var(--red)' : 'color:var(--accent)') + '">&#x1F4C5; ' + item.due + '</span>'; }
   h += '<span class="board-card-time">' + timeAgo(item.updated || item.created) + '</span>';
@@ -54214,6 +54219,41 @@ async function _bdHydrate(id) {
   } catch (e) { /* leave unhydrated; the save guard covers it */ return false; }
 }
 
+// FHL-788B: who follows this card, and the hand-over to another member.
+function _bdRenderAssignee(item) {
+  const sel = document.getElementById('bd-session');
+  const host = sel && sel.parentElement;
+  if (!host) return;
+  let box = document.getElementById('bd-assignee');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'bd-assignee';
+    box.className = 'bd-assignee';
+    host.parentElement.insertBefore(box, host.nextSibling);
+  }
+  box.dataset.id = item.id;
+  const who = item.assignee ? esc(_personFull(item.assignee)) : '<em>nobody</em>';
+  const req = item.requester ? ' <span class="bd-assignee-req">asked by ' + esc(_personFull(item.requester)) + '</span>' : '';
+  box.innerHTML = '<span class="bd-assignee-label">Assignee</span> <span class="bd-assignee-who">' + who + '</span>' + req
+    + ' <button type="button" class="bd-assignee-handover" onclick="_bdHandOver(\'' + escJs(item.id) + '\')">Hand over</button>';
+}
+
+async function _bdHandOver(id) {
+  const to = (prompt('Hand this card to which member? (email)') || '').trim();
+  if (!to) return;
+  try {
+    const r = await fetch('/api/board/' + encodeURIComponent(id) + '/assignee', {
+      method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ assignee: to }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) { showToast(body.message || ('Hand-over refused (' + r.status + ')')); return; }
+    showToast('Assigned to ' + _personFull(body.assignee));
+    if (typeof openBoardDetail === 'function') openBoardDetail(id);
+    if (typeof fetchBoard === 'function') fetchBoard();
+  } catch (e) { showToast('Hand-over failed: ' + e.message); }
+}
+
 async function openBoardDetail(id) {
   const detailGeneration = ++_boardDetailOpenGeneration;
   const detailIdentityCurrent = () => detailGeneration === _boardDetailOpenGeneration;
@@ -54275,6 +54315,7 @@ async function openBoardDetail(id) {
   const keyEl = document.getElementById('bd-key');
   if (keyEl) keyEl.textContent = item.id || '';
   _populateSessionSelect('bd-session', _bdDraftSession(draft, item.session || ''));
+  _bdRenderAssignee(item);
   _bdConfigureGo({ ...item, session: _bdDraftSession(draft, item.session) });
   const dueEl = document.getElementById('bd-due');
   if (dueEl) { dueEl.value = _bdDraftField(draft, 'due', item.due || '') || ''; try { _dpSyncLabel(dueEl); } catch (e) {} }
