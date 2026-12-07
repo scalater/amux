@@ -254,10 +254,62 @@ struct SubRow {
     auth: String,
 }
 
-/// Send to every subscription; prune dead (404/410) ones like the Python
+/// Whose devices a send reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Audience {
+    /// The owner's devices: subscriptions made without a member sign-in.
+    Owner,
+    /// One member's devices (`member:<email>`), and nobody else's.
+    Member(String),
+}
+
+impl Audience {
+    /// The SQL that selects this audience's subscriptions, and its parameter.
+    fn select(&self) -> (&'static str, Option<String>) {
+        match self {
+            Audience::Owner => (
+                "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE member IS NULL",
+                None,
+            ),
+            Audience::Member(m) => (
+                "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE member = ?1",
+                Some(m.clone()),
+            ),
+        }
+    }
+}
+
+/// Endpoints an audience's send would reach (tests and diagnostics).
+pub fn audience_endpoints(conn: &rusqlite::Connection, audience: &Audience) -> rusqlite::Result<Vec<String>> {
+    let (sql, param) = audience.select();
+    let mut stmt = conn.prepare(sql)?;
+    let rows = match param {
+        Some(p) => stmt.query_map([p], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?,
+        None => stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(rows)
+}
+
+/// Send to the owner's devices; prune dead (404/410) ones like the Python
 /// server does. Returns per-endpoint {host, status, detail}.
+///
+/// Members' devices (FHL-788B) are not the owner's: owner alerts never reach
+/// them. A member is reached only through [`send_to`] with their audience.
 pub async fn send_all(
     state: &AppState,
+    title: &str,
+    body: &str,
+    session: &str,
+    tag: &str,
+    url: &str,
+) -> Vec<Value> {
+    send_to(state, &Audience::Owner, title, body, session, tag, url).await
+}
+
+/// Send to one audience's devices. See [`send_all`].
+pub async fn send_to(
+    state: &AppState,
+    audience: &Audience,
     title: &str,
     body: &str,
     session: &str,
@@ -276,18 +328,22 @@ pub async fn send_all(
 
     let subs: Vec<SubRow> = {
         let store = state.store.clone();
+        let audience = audience.clone();
         let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<SubRow>> {
             let conn = store.read()?;
-            let mut stmt = conn.prepare("SELECT endpoint, p256dh, auth FROM push_subscriptions")?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(SubRow {
-                        endpoint: r.get(0)?,
-                        p256dh: r.get(1)?,
-                        auth: r.get(2)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let (sql, param) = audience.select();
+            let mut stmt = conn.prepare(sql)?;
+            let map = |r: &rusqlite::Row<'_>| {
+                Ok(SubRow {
+                    endpoint: r.get(0)?,
+                    p256dh: r.get(1)?,
+                    auth: r.get(2)?,
+                })
+            };
+            let rows = match param {
+                Some(p) => stmt.query_map([p], map)?.collect::<Result<Vec<_>, _>>()?,
+                None => stmt.query_map([], map)?.collect::<Result<Vec<_>, _>>()?,
+            };
             Ok(rows)
         })
         .await;
@@ -398,14 +454,19 @@ async fn subscribe(
         .take(300)
         .collect();
     let created = chrono::Utc::now().timestamp();
+    // A member's device is theirs (FHL-788B): stored with their name, so only
+    // notifications meant for them reach it. Anything else is the owner's.
+    let member: Option<String> = crate::api::org::local_member_actor(&headers)
+        .and_then(crate::api::card_assignee::normalize_person)
+        .and_then(|p| crate::api::card_assignee::subscription_member_for(&p));
     let res = state
         .store
         .write_async(move |conn| {
             conn.execute(
-                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, ua, created)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, ua=excluded.ua",
-                rusqlite::params![endpoint, p256dh, auth, ua, created],
+                "INSERT INTO push_subscriptions (endpoint, p256dh, auth, ua, created, member)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh, auth=excluded.auth, ua=excluded.ua, member=excluded.member",
+                rusqlite::params![endpoint, p256dh, auth, ua, created, member],
             )?;
             Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
         })

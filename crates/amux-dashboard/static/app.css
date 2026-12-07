@@ -4737,6 +4737,11 @@
      verb will touch it. */
   .board-card-archived-live { display:inline-block; font-size:var(--fs-4xs); font-weight:700; padding:1px var(--space-1-5); margin-bottom:var(--space-1); margin-left:var(--space-1);
     border-radius:var(--radius-sm); background:color-mix(in srgb, var(--yellow) 15%, transparent); color:var(--yellow); border:1px solid color-mix(in srgb, var(--yellow) 45%, transparent); }
+  .board-card-assignee { font-size:var(--fs-4xs); padding:1px var(--space-1-5); border-radius:var(--radius-sm); color:var(--text);
+    border:1px solid color-mix(in srgb, var(--text) 30%, transparent); }
+  .bd-assignee { display:flex; gap:var(--space-1-5); align-items:center; flex-wrap:wrap; font-size:var(--fs-xs); margin:var(--space-1) 0; }
+  .bd-assignee-label { font-weight:600; }
+  .bd-assignee-req { opacity:.7; }
   .board-card-shepherd { font-size:var(--fs-4xs); padding:1px var(--space-1-5); border-radius:var(--radius-sm); background:color-mix(in srgb, color-mix(in srgb, var(--purple) 88%, var(--shade)) 15%, transparent);
     color:var(--purple); border:1px dashed color-mix(in srgb, color-mix(in srgb, var(--purple) 88%, var(--shade)) 50%, transparent); }
   /* LEASE (RR-0052 / AMUX-4529). Same chip shape as its neighbours because it
