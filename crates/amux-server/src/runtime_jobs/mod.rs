@@ -62,6 +62,7 @@ pub mod commit_mention_notes;
 pub mod context_health;
 pub mod subscription_relaunch;
 pub mod needsyou_notify;
+pub mod cell_settings;
 pub mod converse_retention;
 pub mod contract_watch;
 pub mod land_queue;

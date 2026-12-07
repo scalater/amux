@@ -17306,6 +17306,19 @@ pub(crate) async fn start_session(
     }
     let mut meta = load_meta(name);
     let provider = provider_of(&cfg);
+    // FHL-788F2: whose account runs this worker. In a cell set to run cards
+    // on the requester's own seats, the launch either points the CLI at that
+    // person's seat, or does not happen: the card then says why (it waits on
+    // a person, or it was switched to the person's other seat).
+    let seat_env = match super::seats::launch_gate(state, name, &provider).await {
+        Ok(env) => env,
+        Err(why) => return (false, why),
+    };
+    if let Some((_, dir)) = seat_env.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR") {
+        // Resume reads the conversation from the folder the worker runs in.
+        update_meta(name, &[(super::claude_config::META_KEY, json!(dir))]);
+        meta = load_meta(name);
+    }
     let uuid_re = cached_re!(r"^[0-9a-fA-F-]{36}$");
     // Resume strategy (py:24250-24295). The Rust origin resolves via the
     // conversation UUID (deterministic, hook-reported); the name-indexed
@@ -17863,7 +17876,7 @@ pub(crate) async fn start_session(
             n_considered = 1, verdict = "opencode_model_routed",
             "the opencode TUI has no --model flag; the worker's model rides OPENCODE_CONFIG_CONTENT");
     }
-    for (key, value) in rules_env {
+    for (key, value) in rules_env.into_iter().chain(seat_env) {
         env_args.push("-e".into());
         env_args.push(format!("{key}={value}"));
     }
@@ -26732,6 +26745,20 @@ async fn rate_limit_sweep(state: &AppState) -> usize {
                 },
             )
         });
+        // SEAT FAILOVER (FHL-788F2): a lane running a card on its requester's
+        // own seat moves to that person's other seat, or the card waits on
+        // them. Once per limit. The project account keeps the resume below.
+        if let Some(obs) = observation.as_ref() {
+            let key = format!("{}:{}", provider_of(&cfg), obs.reset_at);
+            if meta_str(&load_meta(name), "seat_limit_handled") != key {
+                update_meta(name, &[("seat_limit_handled", json!(key))]);
+                if let Some(note) = super::seats::on_limit(state, name, &provider_of(&cfg), obs.reset_at, obs.kind).await {
+                    tracing::info!(session = %name, note = %note, measured = true, n_considered = 1,
+                        verdict = "seat_failover_switched", "seat failover: switched and noted on the card");
+                    continue;
+                }
+            }
+        }
         // AUTOMATIC RESUME (AMUX-5235): decided here, before the stamps below
         // move, so the account rule reads the `since` of a limit that predates
         // this tick. See `auto_resume_decision`.
@@ -35495,6 +35522,24 @@ async fn patch_dispatch(state: &AppState, name: &str, action: &str, body: &Value
 /// The provider/model/effort/yolo restart choreography shared by four config
 /// keys (py:76470-76500 and friends): stash the live conversation id, stop
 /// for restart, start.
+/// Swap a worker's provider through the same path as a config PATCH, and
+/// restart it on the new one (FHL-788F2 failover). Boxed: the restart starts
+/// the worker again, and the start may call back here.
+pub(crate) fn swap_provider<'a>(
+    state: &'a AppState,
+    name: &'a str,
+    provider: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(async move {
+        let running = is_running(name).await;
+        let r = config_patch_with_liveness(state, name, &json!({"provider": provider}), running).await;
+        let ok = r.status().is_success();
+        tracing::info!(session = name, provider, ok, measured = true, n_considered = 1,
+            verdict = "seat_failover_provider_swap", "seat failover: the worker moves to its other provider");
+        ok
+    })
+}
+
 async fn restart_for_swap(state: &AppState, name: &str, provider: &str) -> bool {
     if provider == "claude" {
         // Python captures the LIVE conv id from process argv (py:20546
