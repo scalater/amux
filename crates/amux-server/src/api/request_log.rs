@@ -3564,6 +3564,11 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/board/{id}/claim",
         methods: &["POST"],
     },
+    // FHL-788B: hand a card to a member (assignee). Mounted in api/board.rs.
+    RouteEntry {
+        path: "/api/board/{id}/assignee",
+        methods: &["POST"],
+    },
     // -- skills / slash-commands / map / history
     RouteEntry {
         path: "/api/mcp",

@@ -1729,6 +1729,15 @@ async fn get_contract(
                         this view (archived, deleted, out of scope). x-amux-ids-asked says the \
                         filter ran. The dashboard's change feed patches changed cards with it \
                         in one read instead of one GET per card",
+                "mine": "1 = cards where the caller is the requester or the assignee. The \
+                         caller is the person the server verified, never a parameter",
+                "person": "<email> | member:<email> | owner | me = cards where that person is \
+                           the requester or the assignee. Anything else is a 400 \
+                           board_person_invalid",
+                "waiting_on_me": "1 = needs-you cards whose assignee is the caller",
+                "blocked": "1 = cards that wait on someone or something (needs-you, the legacy \
+                            blocked status, a blocked_on note, or an unfinished dependency). \
+                            Every row carries `waits_on` naming who or what",
             },
             // NOT a filter — descriptive metadata about what `slim` DROPS, so it
             // lives outside `filters`. It sat inside `filters` from 64a9cb7d until
