@@ -138,6 +138,7 @@ pub mod ids {
     pub const CONTEXT_HEALTH: &str = "context-health";
     pub const SUBSCRIPTION_RELAUNCH: &str = "subscription-relaunch";
     pub const NEEDSYOU_NOTIFY: &str = "needsyou-notify";
+    pub const CELL_SETTINGS: &str = "cell-settings";
     pub const DISK_WATCH: &str = "disk-watch";
     pub const LEDGER_CHECKPOINT: &str = "ledger-checkpoint";
     pub const STATUS_HISTORY: &str = "status-history";
@@ -209,6 +210,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::CONTEXT_HEALTH,
     ids::SUBSCRIPTION_RELAUNCH,
     ids::NEEDSYOU_NOTIFY,
+    ids::CELL_SETTINGS,
     ids::DISK_WATCH,
     ids::LEDGER_CHECKPOINT,
     ids::HOST_METRICS,
@@ -803,6 +805,14 @@ pub const CATALOG: &[Doc] = &[
         id: ids::NEEDSYOU_NOTIFY,
         name: "Needs-you notify",
         purpose: "Pushes one notification to a card's assignee, and only to them, when the card enters needs-you.",
+        env: NO_ENV,
+        pref: None,
+        detail: None,
+    },
+    Doc {
+        id: ids::CELL_SETTINGS,
+        name: "Cell settings",
+        purpose: "Pulls this cell's project settings (whose account runs its cards) from the hub it signs in with, keeping the last value read when the hub does not answer.",
         env: NO_ENV,
         pref: None,
         detail: None,

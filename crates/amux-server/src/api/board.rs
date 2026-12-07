@@ -2334,7 +2334,7 @@ fn no_write() -> WriteOutcome {
 /// event site has the freshly written row in hand inside the same write
 /// closure, so the snapshot is one serialization — never a re-read — and the
 /// journal can replay board state without consulting the live table.
-fn ev_snap(row: &IssueRow, mutation: MutationKind) -> PendingEvent {
+pub(crate) fn ev_snap(row: &IssueRow, mutation: MutationKind) -> PendingEvent {
     PendingEvent {
         entity_type: EntityType::Task,
         entity_id: row.id.clone(),

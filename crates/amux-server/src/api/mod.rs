@@ -42,6 +42,7 @@ pub mod done_line;
 pub mod board_intake;
 pub mod board_people_filter;
 pub mod card_assignee;
+pub mod seats;
 pub mod card_requester;
 pub mod board_lifecycle;
 pub mod board_themes;
