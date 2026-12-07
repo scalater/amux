@@ -137,6 +137,7 @@ pub mod ids {
     pub const ACCOUNTABILITY_NUDGE: &str = "accountability-nudge";
     pub const CONTEXT_HEALTH: &str = "context-health";
     pub const SUBSCRIPTION_RELAUNCH: &str = "subscription-relaunch";
+    pub const NEEDSYOU_NOTIFY: &str = "needsyou-notify";
     pub const DISK_WATCH: &str = "disk-watch";
     pub const LEDGER_CHECKPOINT: &str = "ledger-checkpoint";
     pub const STATUS_HISTORY: &str = "status-history";
@@ -207,6 +208,7 @@ pub const ALL_IDS: &[&str] = &[
     ids::ACCOUNTABILITY_NUDGE,
     ids::CONTEXT_HEALTH,
     ids::SUBSCRIPTION_RELAUNCH,
+    ids::NEEDSYOU_NOTIFY,
     ids::DISK_WATCH,
     ids::LEDGER_CHECKPOINT,
     ids::HOST_METRICS,
@@ -793,6 +795,14 @@ pub const CATALOG: &[Doc] = &[
         id: ids::SUBSCRIPTION_RELAUNCH,
         name: "Subscription relaunch",
         purpose: "Relaunches, at an idle boundary and on the same conversation, Claude workers that started before the host's Claude sign-in and still run on ANTHROPIC_API_KEY.",
+        env: NO_ENV,
+        pref: None,
+        detail: None,
+    },
+    Doc {
+        id: ids::NEEDSYOU_NOTIFY,
+        name: "Needs-you notify",
+        purpose: "Pushes one notification to a card's assignee, and only to them, when the card enters needs-you.",
         env: NO_ENV,
         pref: None,
         detail: None,
