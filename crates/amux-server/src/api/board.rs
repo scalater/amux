@@ -32,7 +32,7 @@ use axum::{Json, Router};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub fn routes() -> Router<AppState> {
@@ -4221,6 +4221,16 @@ pub struct ListParams {
     // caller to the working endpoint, the same way the gate 409 publishes its
     // escape. Nothing in the SPA or CLI sends these — verified before making
     // them loud — so this cannot break a client holding a stale service worker.
+    // "My work" filters (FHL-788C). `mine`, `waiting_on_me` and `person=me`
+    // resolve "me" from the verified caller, never from a parameter.
+    #[serde(default)]
+    pub mine: Option<String>,
+    #[serde(default)]
+    pub person: Option<String>,
+    #[serde(default)]
+    pub waiting_on_me: Option<String>,
+    #[serde(default)]
+    pub blocked: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
@@ -4254,6 +4264,10 @@ const RECOGNISED_BOARD_PARAMS: &[&str] = &[
     "ids",
     "limit",
     "offset",
+    "mine",
+    "person",
+    "waiting_on_me",
+    "blocked",
     "q",
     "query",
     "search",
@@ -4654,10 +4668,28 @@ pub async fn list_board(
              default view as a filtered answer (BACKE-3228)"
         );
     }
+    // FHL-788C: the "my work" filters. "Me" is the verified caller.
+    let caller = assignee_caller(&headers);
+    let people_filters = match super::board_people_filter::from_params(
+        qp_truthy(p.mine.as_deref()),
+        p.person.as_deref(),
+        qp_truthy(p.waiting_on_me.as_deref()),
+        qp_truthy(p.blocked.as_deref()),
+        caller.person.as_deref(),
+    ) {
+        Ok(f) => f,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": "board_person_invalid", "detail": msg})),
+            )
+                .into_response()
+        }
+    };
     // ETag based on global_rev — saves 3.5MB on unchanged polls.
     let rev = state.store.current_rev().map(|r| r.0).unwrap_or(0);
     let member_scope = super::org::local_member_scope(&headers);
-    let scope_etag = member_scope
+    let mut scope_etag = member_scope
         .as_ref()
         .map(|scope| {
             use sha2::Digest as _;
@@ -4666,6 +4698,20 @@ pub async fn list_board(
             format!("-{}", &hex::encode(digest)[..12])
         })
         .unwrap_or_default();
+    // A person filter answers differently per caller, so the caller and the
+    // filters are part of the validator: one person's 304 is never another's.
+    if !people_filters.is_empty() {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(
+            format!(
+                "{}\0{:?}",
+                caller.person.as_deref().unwrap_or(""),
+                people_filters
+            )
+            .as_bytes(),
+        );
+        scope_etag.push_str(&format!("-p{}", &hex::encode(digest)[..12]));
+    }
     // `stale` is time-based, so the rev alone cannot validate it. If the
     // fingerprint cannot be read, skip the 304 and let the full read answer.
     let stale_etag = state
@@ -4827,7 +4873,7 @@ pub async fn list_board(
     // A plain count needs no card bodies: hydrating them to take a length cost
     // the dashboard's archive badge 3.4 s on average (AF-1151). Quota and ids
     // have their own selections, so they stay on the path below.
-    if qp_truthy(p.count.as_deref()) && !quota && ids.is_none() {
+    if qp_truthy(p.count.as_deref()) && !quota && ids.is_none() && people_filters.is_empty() {
         return match store
             .read_async(move |conn| {
                 Ok(bs::count_issues_capped(
@@ -4905,10 +4951,38 @@ pub async fn list_board(
         phases.sessions_ms = mark.elapsed().as_millis() as u64;
         // FHL-788B: who asked for each card and who follows it, one query.
         let people = super::card_assignee::people_by_card(&conn)?;
-        Ok((kept, term_total, term_kept, working, attempt_nums, phases, people))
+        // FHL-788C: what each card waits on, and the "my work" filters. A
+        // dependency's status is read from the whole board, not from `kept`,
+        // because the terminal cap may have dropped the dependency itself.
+        let status_of = if kept.iter().any(|r| !r.depends_on.is_empty()) {
+            issue_statuses(&conn)?
+        } else {
+            Default::default()
+        };
+        let mut waits_on: HashMap<String, String> = HashMap::new();
+        let mut kept = kept;
+        kept.retain(|r| {
+            let (requester, assignee) = people.get(&r.id).cloned().unwrap_or_default();
+            let facts = super::board_people_filter::CardFacts {
+                status: &r.status,
+                requester: requester.as_deref(),
+                assignee: assignee.as_deref(),
+                ask_actor: r.ask_actor.as_deref(),
+                blocked_on: r.blocked_on.as_deref(),
+                unmet_dependency: super::board_people_filter::first_unmet(&r.depends_on, &status_of),
+            };
+            if !people_filters.iter().all(|f| f.matches(&facts)) {
+                return false;
+            }
+            if let Some(w) = super::board_people_filter::waits_on(&facts) {
+                waits_on.insert(r.id.clone(), w);
+            }
+            true
+        });
+        Ok((kept, term_total, term_kept, working, attempt_nums, phases, people, waits_on))
     })
     .await;
-    let (kept, term_total, term_kept, working, attempt_nums, mut phases, people) = match joined {
+    let (kept, term_total, term_kept, working, attempt_nums, mut phases, people, waits_on) = match joined {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
@@ -5003,6 +5077,7 @@ pub async fn list_board(
             let (requester, assignee) = people.get(&r.id).cloned().unwrap_or_default();
             v["requester"] = json!(requester);
             v["assignee"] = json!(assignee);
+            v["waits_on"] = json!(waits_on.get(&r.id));
             v
         })
         .collect();
@@ -18251,6 +18326,13 @@ async fn assign_item(
 }
 
 /// Who is asking for a hand-over, from what the server verified on the request.
+/// Status of every live card, by id (FHL-788C: whether a dependency is done).
+fn issue_statuses(conn: &rusqlite::Connection) -> rusqlite::Result<HashMap<String, String>> {
+    let mut stmt = conn.prepare_cached("SELECT id, status FROM issues WHERE deleted IS NULL")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    rows.collect()
+}
+
 fn assignee_caller(headers: &HeaderMap) -> super::card_assignee::Caller {
     use super::human_proof::Proven;
     match super::human_proof::proven(headers) {
@@ -21161,5 +21243,141 @@ mod card_assignee_route_tests {
         let (status, body) = assign(&state, admin, "ben@example.test").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["assignee"], "member:ben@example.test");
+    }
+}
+
+#[cfg(test)]
+mod board_people_filter_route_tests {
+    //! FHL-788C through GET /api/board: mine, by person, waiting on me, blocked.
+    use super::*;
+    use axum::body::to_bytes;
+
+    const ANA: &str = "ana@example.test";
+    const BEN: &str = "ben@example.test";
+
+    /// (id, status, requester, assignee, depends_on)
+    type Seed = (&'static str, &'static str, &'static str, Option<&'static str>, Option<&'static str>);
+
+    fn fixture() -> AppState {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(crate::db::Store::open(&dir.path().join("people.db")).expect("open store"));
+        crate::test_tempdirs::keep(dir);
+        store
+            .write(|conn| {
+                for email in [ANA, BEN] {
+                    conn.execute(
+                        "INSERT INTO org_members (id, email, name, role, joined_at) VALUES (?1, ?1, ?1, 'member', 1)",
+                        rusqlite::params![email],
+                    )?;
+                }
+                let cards: [Seed; 5] = [
+                    ("P-1", "todo", ANA, None, None),
+                    ("P-2", "needsyou", ANA, Some(BEN), None),
+                    ("P-3", "doing", BEN, None, None),
+                    ("P-4", "todo", BEN, None, Some(r#"["P-3"]"#)),
+                    ("P-5", "todo", BEN, None, Some(r#"["P-9"]"#)),
+                ];
+                for (id, status, req, assignee, deps) in cards {
+                    conn.execute(
+                        "INSERT INTO issues (id, title, status, created, updated, depends_on) VALUES (?1, ?1, ?2, 1, 1, ?3)",
+                        rusqlite::params![id, status, deps],
+                    )?;
+                    conn.execute(
+                        "UPDATE issues SET requester = ?2 WHERE id = ?1",
+                        rusqlite::params![id, format!("member:{req}")],
+                    )?;
+                    if let Some(a) = assignee {
+                        conn.execute(
+                            "UPDATE issues SET assignee = ?2 WHERE id = ?1",
+                            rusqlite::params![id, format!("member:{a}")],
+                        )?;
+                    }
+                }
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .expect("seed");
+        AppState {
+            store,
+            started: std::time::Instant::now(),
+            build_hash: "people-test".into(),
+            auth_token: None,
+            reconciled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
+    async fn list(state: &AppState, headers: HeaderMap, q: Value) -> (StatusCode, Value) {
+        let r = list_board(
+            State(state.clone()),
+            headers,
+            axum::extract::RawQuery(None),
+            Query(serde_json::from_value(q).unwrap()),
+        )
+        .await;
+        let status = r.status();
+        let bytes = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn ids(v: &Value) -> Vec<String> {
+        let mut out: Vec<String> = v
+            .as_array()
+            .map(|a| a.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn mine_shows_the_cards_i_asked_for_or_follow() {
+        let state = fixture();
+        let ana = crate::api::org::test_member_headers(ANA, false);
+        let (status, body) = list(&state, ana, json!({"mine": "1"})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(ids(&body), ["P-1", "P-2"]);
+
+        let ben = crate::api::org::test_member_headers(BEN, false);
+        let (_, body) = list(&state, ben, json!({"mine": "1"})).await;
+        assert_eq!(ids(&body), ["P-2", "P-3", "P-4", "P-5"], "assignee of P-2, requester of the rest");
+    }
+
+    #[tokio::test]
+    async fn by_person_waiting_on_me_and_blocked() {
+        let state = fixture();
+        let ana = crate::api::org::test_member_headers(ANA, false);
+        let (_, body) = list(&state, ana.clone(), json!({"person": BEN})).await;
+        assert_eq!(ids(&body), ["P-2", "P-3", "P-4", "P-5"]);
+
+        let (_, body) = list(&state, ana.clone(), json!({"waiting_on_me": "1"})).await;
+        assert!(ids(&body).is_empty(), "P-2 waits on its assignee, not on its requester");
+        let ben = crate::api::org::test_member_headers(BEN, false);
+        let (_, body) = list(&state, ben, json!({"waiting_on_me": "1"})).await;
+        assert_eq!(ids(&body), ["P-2"]);
+
+        let (_, body) = list(&state, ana, json!({"blocked": "1"})).await;
+        assert_eq!(ids(&body), ["P-2", "P-4"], "an unknown dependency (P-9) does not block");
+        let rows = body.as_array().unwrap();
+        let waits = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["waits_on"].clone();
+        assert_eq!(waits("P-2"), "waiting on ben");
+        assert_eq!(waits("P-4"), "blocked by P-3");
+    }
+
+    #[tokio::test]
+    async fn me_is_never_a_parameter_and_a_bad_person_is_refused() {
+        let state = fixture();
+        let (status, body) = list(&state, HeaderMap::new(), json!({"mine": "1"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(ids(&body).is_empty(), "nobody verified: mine matches nothing");
+
+        let ana = crate::api::org::test_member_headers(ANA, false);
+        let (status, body) = list(&state, ana, json!({"person": "not an email"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "board_person_invalid");
+    }
+
+    #[test]
+    fn the_filter_params_are_recognised() {
+        for k in ["mine", "person", "waiting_on_me", "blocked"] {
+            assert!(RECOGNISED_BOARD_PARAMS.contains(&k), "{k}");
+        }
     }
 }

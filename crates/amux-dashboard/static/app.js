@@ -49701,8 +49701,26 @@ let _boardViewsLoaded = false;
 let _boardEtag = null;
 let _boardReadGeneration = 0;
 let _boardReadAppliedGeneration = 0;
+// FHL-788C: "my work". Only the server knows who "me" is (the verified
+// caller), so the two me-relative sets come from it; `person:` and
+// `is:blocked` match on fields every row already carries.
+let _bdPeople = { mine: new Set(), waitingonme: new Set() };
+async function _bdPeopleRefresh() {
+  const one = async (flag) => {
+    try {
+      const r = await fetch(API + '/api/board?all=1&archived=0&slim=1&' + flag + '=1');
+      if (!r.ok) return null;
+      const rows = await r.json();
+      return new Set((Array.isArray(rows) ? rows : []).map(x => x.id));
+    } catch (e) { return null; }
+  };
+  const [mine, waiting] = await Promise.all([one('mine'), one('waiting_on_me')]);
+  if (mine) _bdPeople.mine = mine;
+  if (waiting) _bdPeople.waitingonme = waiting;
+}
 async function fetchBoard() {
   const readGeneration = ++_boardReadGeneration;
+  _bdPeopleRefresh().then(() => { if (_bqIsPeopleQuery()) renderBoard(); }).catch(() => {});
   // Saved views sync via /api/prefs so a view made on the desktop is on the
   // phone. Fetched once, not on every board poll.
   if (!_boardViewsLoaded) { _boardViewsLoaded = true; await _boardViewsLoad(); }
@@ -50882,6 +50900,9 @@ function _bqSessionIndex() {
 const _NEEDS_HUMAN_TAGS = new Set(['needs:you', 'needs:ethan', 'needs:human',
   'blocked:human', 'human-gated', 'awaiting-decision', 'awaiting-ethan']);
 
+function _bqIsPeopleQuery() {
+  return /\bis:(mine|waitingonme)\b/i.test(String(boardSearchQuery || ''));
+}
 function _bqIs(item, val, ix) {
   const st = _statusCanon(item.status);
   const sess = item.session ? ix[item.session] : null;
@@ -50922,6 +50943,9 @@ function _bqIs(item, val, ix) {
     // honest signals, no prose-guessing (the MO-3049 lesson): your own cards
     // (owner:human), a card the owning session explicitly marked
     // needs-human, and the live waiting/gated state.
+    // FHL-788C: me-relative sets, answered by the server for the verified caller.
+    case 'mine':        return _bdPeople.mine.has(item.id);
+    case 'waitingonme': return _bdPeople.waitingonme.has(item.id);
     case 'blocked': {
       if (!_bqIs(item, 'open', ix)) return false;
       if (_bqIs(item, 'needsyou', ix) || _bqIs(item, 'rotting', ix)) return true;
@@ -51010,6 +51034,11 @@ function _bqMatch(item, ast, ix) {
       case 'owner':    hit = vals.includes(item.owner_type === 'agent' ? 'agent' : 'human'); break;
       case 'type':     hit = vals.includes((item.type || 'code').toLowerCase()); break;
       case 'tag':      hit = (item.tags || []).some(t => vals.includes(t.toLowerCase())); break;
+      case 'person':   hit = [item.requester, item.assignee].some(p => {
+                         if (!p) return false;
+                         const full = String(p).toLowerCase(), bare = full.replace(/^member:/, '');
+                         return vals.some(v => v === full || v === bare || v === bare.split('@')[0]);
+                       }); break;
       // `group:` means the card's OWNER is in that group — what "group" means
       // everywhere else in amux (worker tags, /api/board?group=, the scope
       // panel). It used to alias `tag:`, i.e. the CARD's own tags, a different
@@ -51389,6 +51418,9 @@ const _BOARD_BUILTIN_VIEWS = [
   { id: '_rotting',  name: 'Rotting',     q: 'is:rotting',                hint: 'Claimed in-flight, session idle 7d+'},
   { id: '_orphan',   name: 'Unowned',     q: 'is:orphan is:open',         hint: 'Open, but no worker can execute it' },
   { id: '_mine',     name: 'Mine',        q: 'owner:human is:open',       hint: 'Your own issues, not the agent cards' },
+  { id: '_mywork',   name: 'My work',     q: 'is:mine is:open',           hint: 'Cards you asked for or follow (requester or assignee)' },
+  { id: '_waitme',   name: 'Waiting on me', q: 'is:waitingonme',          hint: 'Needs-you cards whose assignee is you' },
+  { id: '_blocked',  name: 'Blocked',     q: 'is:blocked',                hint: 'Cards waiting on someone or something; each card says what' },
   { id: '_archived', name: 'Archived',    q: 'is:archived',               hint: 'Cards belonging to archived workers' },
 ];
 let _boardViews = [];        // user-saved: [{id,name,q}]
@@ -51415,6 +51447,7 @@ function _boardApplyView(id) {
   if (box) box.value = q;
   boardSearchQuery = q;
   renderBoard();
+  if (_bqIsPeopleQuery()) _bdPeopleRefresh().then(renderBoard).catch(() => {});
 }
 async function _boardSaveCurrentView() {
   const q = ((document.getElementById('board-search') || {}).value || '').trim();
@@ -52166,6 +52199,7 @@ function _renderBoardCard(item) {
   h += '<div class="board-card-footer">';
   if (boardViewMode !== 'worker' && item.session) h += '<span class="board-card-session" data-session="' + esc(item.session) + '">' + (_liveNow ? '<span class="board-live-dot"></span>' : '') + _hlSearch(esc(item.session), _bq) + '</span>';
   if (item.shepherd) h += '<span class="board-card-shepherd" data-session="' + esc(item.shepherd) + '" title="Shepherd: watching this for the owner. NOT accountable for executing it.">&#x1F441; watched by ' + _hlSearch(esc(item.shepherd), _bq) + '</span>';
+  if (item.waits_on) h += '<span class="board-card-waits" title="' + esc(item.waits_on) + '">' + esc(item.waits_on) + '</span>';
   if (item.assignee) h += '<span class="board-card-assignee" data-assignee="' + esc(item.assignee) + '" title="Assignee: ' + esc(_personFull(item.assignee)) + ' follows this card">' + _hlSearch(esc(_personShort(item.assignee)), _bq) + '</span>';
   groups.forEach(function(t) { h += '<span class="board-card-tag" data-tag="' + esc(t) + '">' + _hlSearch(esc(t), _bq) + '</span>'; });
   if (item.due) { const today = new Date().toISOString().slice(0,10); const overdue = item.due < today && item.status !== 'done'; h += '<span class="board-card-time" style="' + (overdue ? 'color:var(--red)' : 'color:var(--accent)') + '">&#x1F4C5; ' + item.due + '</span>'; }
