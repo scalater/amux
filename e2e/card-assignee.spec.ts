@@ -18,7 +18,10 @@ test('a card handed to a member shows that member on the card face', async ({ pa
   const ownerHeaders = { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' };
 
   // A member of this cell: invited by the owner, joined in their own browser.
-  const email = 'ben@example.test';
+  // One member per run: specs share each project's server and run in
+  // parallel, so a fixed address lets one spec's cleanup remove another's member.
+  const who = `ben-${test.info().parallelIndex}-${test.info().repeatEachIndex}-${Date.now().toString(36)}`;
+  const email = `${who}@example.test`;
   const invite = await request.post('/api/org/invites', {
     headers: ownerHeaders,
     data: { email, scope_level: 'global', grant_host_access: true },
@@ -54,8 +57,8 @@ test('a card handed to a member shows that member on the card face', async ({ pa
     await owner.evaluate(() => (window as any).switchView('board'));
     await owner.evaluate(() => (window as any).fetchBoard());
     const face = owner.locator(`.board-card[data-id="${cardId}"] .board-card-assignee`).first();
-    await expect(face).toHaveText('ben');
-    await expect(face).toHaveAttribute('title', /ben@example\.test/);
+    await expect(face).toHaveText(who);
+    await expect(face).toHaveAttribute('title', new RegExp(email.replace(/\./g, '\\.')));
   } finally {
     if (cardId) await request.delete(`/api/board/${encodeURIComponent(cardId)}`, { headers: ownerHeaders });
     const members = await (await request.get('/api/org/members', { headers: ownerHeaders })).json().catch(() => []);
