@@ -397,16 +397,27 @@ pub async fn launch_gate(state: &crate::api::AppState, lane: &str, provider: &st
     let home = crate::api::session_verbs::home();
     let (lane_s, provider_s) = (lane.to_string(), provider.to_string());
     let now = chrono::Utc::now().timestamp();
-    let plan = state
+    let (plan, requester) = state
         .store
-        .read_async(move |conn| Ok(plan_launch(conn, &home, &lane_s, &provider_s, now)))
+        .read_async(move |conn| {
+            let requester = crate::api::card_requester::active_lane_requester(conn, &lane_s).ok().flatten();
+            Ok((plan_launch(conn, &home, &lane_s, &provider_s, now), requester))
+        })
         .await
         .map_err(|e| format!("could not read whose account runs this worker: {e}"))?;
     match plan {
-        LaunchPlan::Default => Ok(Vec::new()),
+        LaunchPlan::Default => {
+            record_launch(state, lane, now, &Account::Project, requester.as_deref().unwrap_or(""), provider).await;
+            Ok(Vec::new())
+        }
         LaunchPlan::Seat { account, env } => {
             tracing::info!(session = lane, provider, account = %account.label(), measured = true, n_considered = 1,
                 verdict = "worker_on_requester_seat", "the worker runs on the requester's own seat");
+            let person = match &account {
+                Account::Seat(p) => p.clone(),
+                Account::Project => requester.clone().unwrap_or_default(),
+            };
+            record_launch(state, lane, now, &account, &person, provider).await;
             Ok(env)
         }
         LaunchPlan::Switch { card, to, account } => {
@@ -426,6 +437,24 @@ pub async fn launch_gate(state: &crate::api::AppState, lane: &str, provider: &st
             }
             Err(wait.question())
         }
+    }
+}
+
+/// Remember which account this launch runs on and for whom, so usage can be
+/// shown by person (FHL-807). A failed write is logged, never a reason not to
+/// launch.
+async fn record_launch(state: &crate::api::AppState, lane: &str, now: i64, account: &Account, person: &str, provider: &str) {
+    let (lane_s, kind, person_s, provider_s) = (lane.to_string(), account.kind(), person.to_string(), provider.to_string());
+    let res = state
+        .store
+        .write_async(move |conn| {
+            crate::api::usage_by_person::record_launch(conn, &lane_s, now, kind, &person_s, &provider_s)?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(session = lane, error = %e, verdict = "lane_account_unrecorded", measured = true, n_considered = 1,
+            "could not record which account this launch runs on; its usage will fall back to the card's requester");
     }
 }
 

@@ -2272,6 +2272,11 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/usage/accounts/readings",
         methods: &["POST"],
     },
+    // FHL-807: usage by person and account (usage_by_person.rs).
+    RouteEntry {
+        path: "/api/usage/by-person",
+        methods: &["GET"],
+    },
     RouteEntry {
         path: "/api/alert/config",
         methods: &["GET", "PATCH"],

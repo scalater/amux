@@ -1189,6 +1189,11 @@ pub(crate) fn tool_defs() -> Value {
          "inputSchema": {"type": "object", "required": ["id", "answer"], "properties": {
             "id": {"type": "string"}, "answer": {"type": "string", "minLength": 1, "maxLength": 8000}}},
          "annotations": rw},
+        {"name": "usage_summary", "title": "Usage by person",
+         "description": "Tokens and cost in the last window_hours, one row per person, account (project or requester), provider and model, heaviest first. A person is member:<email>; an empty person is usage nobody can be named for.",
+         "inputSchema": {"type": "object", "properties": {
+            "window_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "Window in hours (default 24)"}}},
+         "annotations": ro},
     ])
 }
 
@@ -1488,6 +1493,20 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             let now_status = after.get("status").cloned().unwrap_or(Value::Null);
             let landed = now_status.as_str() != Some("needsyou");
             tool_result(json!({"status": code, "answered_by": answered_by(member), "board_now_says": now_status, "landed": landed}), !landed)
+        }
+        "usage_summary" => {
+            let hours = match args.get("window_hours") {
+                None | Some(Value::Null) => 24,
+                Some(v) => match v.as_i64() {
+                    Some(h) if (1..=super::usage_by_person::MAX_WINDOW_HOURS).contains(&h) => h,
+                    _ => return tool_err("window_hours must be an integer from 1 to 720"),
+                },
+            };
+            let (code, v) = local(state, who, g, reqwest::Method::GET, &format!("/api/usage/by-person?hours={hours}"), None).await;
+            if code != 200 {
+                return tool_result(json!({"status": code, "response": v}), true);
+            }
+            tool_result(v, false)
         }
         other => tool_err(&format!("unknown tool {other}")),
     }
@@ -1851,7 +1870,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "amux");
         let (_, _, tl) = call(&a, rpc("tools/list", Some(at))).await;
         let names: Vec<&str> = tl["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_workers", "read_worker", "message_worker", "list_board", "add_card", "update_card_status", "answer_card"]);
+        assert_eq!(names, ["list_workers", "read_worker", "message_worker", "list_board", "add_card", "update_card_status", "answer_card", "usage_summary"]);
         for t in tl["result"]["tools"].as_array().unwrap() {
             assert_eq!(t["annotations"]["destructiveHint"], false, "no destructive tool ships");
             assert_eq!(t["annotations"]["readOnlyHint"], !write_tool(t["name"].as_str().unwrap()));
