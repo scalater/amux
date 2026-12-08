@@ -177,6 +177,11 @@ const invite = async email => {
 const available = async (headers = {}) => (await raw('GET', amux.base + '/sso/available', {headers})).body;
 const counters = async () => (await amux.req('GET', '/api/contract/counters', undefined, 10000, OWNER())).body;
 const isShell = r => r.status === 200 && r.text.includes('AMUX-BOOTSTRAP');
+/** waitForURL that says where the page was when it gave up. */
+const until = async (page, pred, timeout) => {
+  try { await page.waitForURL(pred, {timeout, waitUntil: 'domcontentloaded'}); }
+  catch (e) { throw Error(`page stayed at ${page.url()}: ${(await page.content().catch(() => '')).slice(0, 200)}\n${(page.trail || []).join('\n')}\ncookies: ${JSON.stringify((await page.context().cookies()).map(c => [c.name, c.domain, c.secure, c.sameSite]))}`); }
+};
 const SSO_ENV = {AMUX_OIDC_ISSUER: ISSUER, AMUX_OIDC_CLIENT_ID: CLIENT_ID, AMUX_OIDC_CLIENT_SECRET: CLIENT_SECRET};
 const ANN = 'ann@e2e.invalid';
 
@@ -312,8 +317,11 @@ try {
       }
     }));
     const page = await ctx.newPage();
+    page.trail = [];
+    page.on('request', r => { if (r.isNavigationRequest() || r.url().includes('/sso/') || r.url().includes('/api/sessions')) page.trail.push(`> ${r.method()} ${r.url()} ${r.headers().cookie ? 'cookie' : ''}`); });
+    page.on('response', async r => { const u = r.url(); if (u.includes('/sso/callback')) page.trail.push('callback set-cookie: ' + JSON.stringify((await r.headersArray()).filter(h => h.name.toLowerCase() === 'set-cookie').map(h => h.value.replace(/=[^;]+/, '=…')))); if (r.request().isNavigationRequest() || u.includes('/sso/') || u.includes('/api/sessions')) page.trail.push(`< ${r.status()} ${u} ${(r.headers()['set-cookie'] || '').split('\n').map(c => c.split('=')[0]).join(',')}`); });
     await page.goto(amux.base + '/#peek=w1', {waitUntil: 'domcontentloaded'});
-    await page.waitForURL(u => u.origin === amux.base.replace(/\/$/, '') && !u.pathname.startsWith('/sso'), {timeout: 30000});
+    await until(page, u => u.origin === amux.base.replace(/\/$/, '') && !u.pathname.startsWith('/sso'), 30000);
     await page.waitForFunction(() => !document.documentElement.classList.contains('amux-sso-pending'), null, {timeout: 20000});
     check('i. a cold load signs in on its own and the dashboard opens', await page.locator('#settings-menu').count() === 1
       && await page.evaluate(() => getComputedStyle(document.body).visibility) === 'visible', {url: page.url(), seen});
@@ -325,7 +333,7 @@ try {
     await ctx.clearCookies({name: 'amux_sso_hold'});
     idp.mode = 'hub403';
     const trips = idp.authorizeSeen.length;
-    await page.waitForURL(u => u.href.startsWith(ISSUER), {timeout: 60000});
+    await until(page, u => u.href.startsWith(ISSUER), 60000);
     check('i. a session that ends while the page is open goes to sign in on its own',
       (await page.content()).includes(HUB_403) && idp.authorizeSeen.length === trips + 1, page.url());
 
@@ -333,7 +341,7 @@ try {
     seen.length = 0;
     await ctx.clearCookies({name: 'amux_sso_hold'});
     await page.goto(amux.base + '/?from=cache', {waitUntil: 'domcontentloaded'}).catch(() => {});
-    await page.waitForURL(u => u.href.startsWith(ISSUER) || u.pathname.startsWith('/sso/login'), {timeout: 30000});
+    await until(page, u => u.href.startsWith(ISSUER) || u.pathname.startsWith('/sso/login'), 30000);
     const dash = seen.filter(s => s.dashboard);
     check('i. a signed-out load never shows the dashboard before it leaves', dash.every(s => s.visibility === 'hidden'), seen);
 
@@ -351,7 +359,7 @@ try {
 
     // ?sso=off: the dashboard's own sign-in, with the SSO button as the fallback.
     await page.goto(amux.base + '/?sso=off', {waitUntil: 'domcontentloaded'});
-    await page.locator('#amux-auth-withheld-sso').waitFor({timeout: 30000});
+    await page.locator('#amux-auth-withheld-sso').waitFor({timeout: 30000, waitUntil: 'domcontentloaded'});
     check('i. ?sso=off shows the dashboard sign-in bar with the manual SSO button',
       idp.authorizeSeen.length === t2 && /Sign in with/.test(await page.locator('#amux-auth-withheld-sso').innerText()), page.url());
     await ctx.close();

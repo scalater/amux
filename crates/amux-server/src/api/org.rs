@@ -600,15 +600,19 @@ pub(crate) fn local_member_is_admin(headers: &HeaderMap) -> bool {
         && headers.get(MEMBER_ADMIN_HEADER).and_then(|v| v.to_str().ok()) == Some("1")
 }
 
+// Every `cookie` field, not the first: over HTTP/2 Chrome sends each cookie
+// as its own field (RFC 7540 8.1.2.5), so reading only the first missed the
+// member session whenever another cookie (amux_sso_hold, set on the way to
+// the provider) came ahead of it, and a signed-in member looked signed out.
 fn member_cookie(headers: &HeaderMap) -> Option<&str> {
     headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|part| {
-                let (name, value) = part.trim().split_once('=')?;
-                (name == MEMBER_COOKIE && !value.is_empty()).then_some(value)
-            })
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == MEMBER_COOKIE && !value.is_empty()).then_some(value)
         })
 }
 
@@ -2137,6 +2141,19 @@ pub async fn delete_invite(State(state): State<AppState>, Path(token): Path<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_member_cookie_is_found_in_any_http2_cookie_field() {
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, "amux_sso_hold=sent".parse().unwrap());
+        h.append(header::COOKIE, "a=1; amux_member=tok".parse().unwrap());
+        assert_eq!(member_cookie(&h), Some("tok"));
+        assert!(has_local_member_cookie(&h));
+        let mut none = HeaderMap::new();
+        none.append(header::COOKIE, "amux_sso_hold=sent".parse().unwrap());
+        none.append(header::COOKIE, "amux_member=".parse().unwrap());
+        assert_eq!(member_cookie(&none), None);
+    }
     use crate::db::Store;
     use axum::body::Body;
     use axum::http::{header, HeaderMap, Request};
