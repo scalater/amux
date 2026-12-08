@@ -92,13 +92,13 @@ pub fn routes() -> Router<AppState> {
 /// came in on that socket — never from a client-supplied `Host` header, which
 /// would let any client trigger the migration prompt against the real origin.
 type Legacy = Option<axum::Extension<crate::legacy_port::OnLegacyListener>>;
-type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+pub(crate) type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
 
 fn legacy_port_of(l: Legacy) -> Option<u16> {
     l.map(|axum::Extension(crate::legacy_port::OnLegacyListener(p))| p)
 }
 
-fn peer_ip(peer: Peer) -> Option<IpAddr> {
+pub(crate) fn peer_ip(peer: Peer) -> Option<IpAddr> {
     peer.map(|Extension(ConnectInfo(addr))| addr.ip())
 }
 
@@ -429,7 +429,44 @@ async fn serve_shell(
             }
         }
     }
+    // With single sign-on set up, a signed-out person who opens the dashboard
+    // goes to sign in before any of it (or its cached data) is shown (sso.rs,
+    // "Signing in on its own"). The service worker's fetch is not a page load
+    // and gets the shell as before.
+    if let Some(to) = super::sso::shell_redirect(headers, uri, browser_signed_in(state, headers, uri, peer)).await {
+        return to;
+    }
     serve_index(state, legacy, headers, uri, peer)
+}
+
+/// Whether this browser already has a way in: an owner credential or session,
+/// a live member session, or the trust a reload gives it (this machine, or
+/// the owner's own tailnet device). The quiet twin of
+/// `owner_bootstrap_allowed` for the sign-in redirect: it logs nothing. A
+/// member cookie the server no longer accepts (expired or revoked) is not a
+/// way in, and never makes this browser the owner.
+pub(crate) async fn browser_signed_in(state: &AppState, headers: &HeaderMap, uri: &Uri, peer: Option<IpAddr>) -> bool {
+    if state.auth_token.is_none()
+        || super::auth::has_owner_token(state, headers, uri)
+        || has_owner_session(state, headers)
+        || super::org::is_verified_local_member(headers)
+    {
+        return true;
+    }
+    if super::org::has_local_member_cookie(headers) {
+        return false;
+    }
+    let authority = request_authority(headers, uri);
+    if super::fs::browser_is_on_this_machine(peer, authority.as_deref())
+        && !std::env::var("AMUX_RS_SHELL_AS_REMOTE").is_ok_and(|v| v == "1")
+        && !relayed_without_front_door(headers)
+    {
+        return true;
+    }
+    match peer {
+        Some(ip) => tailnet_auth::verified(ip).await,
+        None => false,
+    }
 }
 
 fn request_authority(headers: &HeaderMap, uri: &Uri) -> Option<String> {
