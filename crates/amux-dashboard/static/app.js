@@ -7373,6 +7373,9 @@ function _amuxAuthWithheldBanner() {
   bar.innerHTML='<b>Not signed in to this server.</b> Cached information may be stale. <button class="btn" onclick="_openConnectionSecurity(event)">Connection &amp; security · Sign in</button>';
   document.body.appendChild(bar);
   _ssoOffer();
+  // A session that ended while the page was open: on a server with single sign-on
+  // the gate in index.html sends this browser to sign in again on its own.
+  if (typeof window._amuxSsoGate === 'function') window._amuxSsoGate();
 }
 
 let _sessEtag = null;

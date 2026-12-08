@@ -33,11 +33,24 @@
 //! | `AMUX_OIDC_CLIENT_ID`, `AMUX_OIDC_CLIENT_SECRET` | the client registered with the provider (the secret may be empty for a public client) |
 //! | `AMUX_OIDC_REDIRECT_URL` | defaults to `https://<host>/sso/callback` |
 //! | `AMUX_OIDC_SCOPES` | defaults to `openid email profile` |
+//!
+//! Signing in on its own (scalater fork, FHL-727 F1): with SSO set up, a
+//! signed-out person who opens the dashboard is sent to `/sso/login?auto=1`
+//! and on to the provider, before any page or cached data is shown. Only a
+//! real page load is sent (`Sec-Fetch-Mode: navigate`), never the service
+//! worker's or a script's fetch. Every such trip sets the `amux_sso_hold`
+//! cookie for two minutes; an automatic trip that finds it shows a page
+//! instead of leaving again, so a provider that refuses (the hub's 403 for a
+//! viewer or a non-member) or a session the cell does not accept can never
+//! loop. Signing out sets the same cookie to `out`, so a provider that still
+//! holds a session does not sign the person straight back in. The manual
+//! button, `/sso/login` without `auto`, always goes to the provider, and
+//! `/?sso=off` serves the dashboard's own sign-in for the owner.
 
 use super::AppState;
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
@@ -58,6 +71,10 @@ const PENDING_MAX: usize = 2000;
 const CACHE_TTL: Duration = Duration::from_secs(600);
 /// `amr` values (RFC 8176) that mean more than a password was shown.
 const MFA_AMR: &[&str] = &["mfa", "otp", "hwk", "swk", "sc", "fido", "fpt", "face", "iris", "retina", "vbm"];
+/// Set by every trip to the provider and by signing out (see the module docs).
+pub const HOLD_COOKIE: &str = "amux_sso_hold";
+const HOLD_SENT_SECS: i64 = 120;
+const HOLD_OUT_SECS: i64 = 12 * 3600;
 
 pub(crate) mod counters {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +85,8 @@ pub(crate) mod counters {
     pub static MFA_FROM_IDP: AtomicU64 = AtomicU64::new(0);
     pub static REQUIRED_WOULD_REFUSE: AtomicU64 = AtomicU64::new(0);
     pub static REQUIRED_REFUSED: AtomicU64 = AtomicU64::new(0);
+    pub static AUTO_STARTED: AtomicU64 = AtomicU64::new(0);
+    pub static AUTO_HELD: AtomicU64 = AtomicU64::new(0);
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -407,8 +426,122 @@ pub fn availability(cfg: Option<&Config>) -> Value {
     }
 }
 
-async fn available() -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(availability(config().as_ref()))).into_response()
+/// `availability`, plus whether this browser is signed in and so whether the
+/// dashboard should send it to sign in on its own (`auto`).
+pub fn availability_for(cfg: Option<&Config>, signed_in: bool) -> Value {
+    let mut v = availability(cfg);
+    if v["configured"] == json!(true) {
+        v["signed_in"] = json!(signed_in);
+        v["auto"] = json!(!signed_in);
+    }
+    v
+}
+
+async fn available(State(state): State<AppState>, headers: HeaderMap, uri: Uri, peer: super::static_files::Peer) -> Response {
+    let cfg = config();
+    let signed_in = match cfg.as_ref() {
+        Some(_) => super::static_files::browser_signed_in(&state, &headers, &uri, super::static_files::peer_ip(peer)).await,
+        None => false,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(availability_for(cfg.as_ref(), signed_in))).into_response()
+}
+
+// ── Signing in on its own ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// An automatic or manual trip to the provider started less than two minutes ago.
+    Sent,
+    /// The person signed out on this device.
+    SignedOut,
+}
+
+/// The hold cookie, from every `cookie` field (HTTP/2 may split them).
+pub fn hold(headers: &HeaderMap) -> Option<Hold> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|c| c.split(';'))
+        .find_map(|part| match part.trim().split_once('=') {
+            Some((HOLD_COOKIE, "sent")) => Some(Hold::Sent),
+            Some((HOLD_COOKIE, "out")) => Some(Hold::SignedOut),
+            _ => None,
+        })
+}
+
+fn hold_cookie(value: &str, secs: i64) -> String {
+    format!("{HOLD_COOKIE}={value}; Path=/; Max-Age={secs}; HttpOnly; Secure; SameSite=Lax")
+}
+
+/// Set by signing out (connection.rs), so the provider's own session does
+/// not sign the person straight back in.
+pub fn signed_out_cookie() -> String {
+    hold_cookie("out", HOLD_OUT_SECS)
+}
+
+/// A person opening a page, not the service worker or a script: only such a
+/// load is sent to the provider on its own.
+pub fn is_page_load(headers: &HeaderMap) -> bool {
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+    h("sec-fetch-mode") == Some("navigate") && matches!(h("sec-fetch-dest"), None | Some("document"))
+}
+
+/// `?sso=off`: the owner's way to the dashboard's own sign-in (break glass).
+pub fn opted_out(uri: &Uri) -> bool {
+    uri.query().is_some_and(|q| q.split('&').any(|p| p == "sso=off"))
+}
+
+/// Single sign-on is set up well enough to send people to it.
+pub fn usable() -> bool {
+    config().is_some_and(|c| issuer_allowed(&c.issuer))
+}
+
+/// The whole decision for one dashboard load.
+pub fn should_auto(usable: bool, signed_in: bool, page_load: bool, opted_out: bool) -> bool {
+    usable && !signed_in && page_load && !opted_out
+}
+
+pub fn auto_href(next: &str) -> String {
+    format!("/sso/login?auto=1&next={}", enc(&safe_next(Some(next))))
+}
+
+/// The dashboard shell's redirect (static_files.rs), when this load should
+/// go to sign in on its own. `signed_in` is asked only when it matters.
+pub async fn shell_redirect<F: std::future::Future<Output = bool>>(headers: &HeaderMap, uri: &Uri, signed_in: F) -> Option<Response> {
+    if !should_auto(usable(), false, is_page_load(headers), opted_out(uri)) || signed_in.await {
+        return None;
+    }
+    let next = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    Some((StatusCode::SEE_OTHER, [(header::LOCATION, auto_href(next)), (header::CACHE_CONTROL, "no-store".into())]).into_response())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Provider,
+    Stay(Hold),
+}
+
+/// An automatic trip that finds a hold stays; anything else goes on.
+fn step(auto: bool, hold: Option<Hold>) -> Step {
+    match (auto, hold) {
+        (true, Some(h)) => Step::Stay(h),
+        _ => Step::Provider,
+    }
+}
+
+fn hold_page(h: Hold, next: &str, provider: &str) -> Response {
+    let manual = format!("/sso/login?next={}", enc(next));
+    let label = format!("Sign in with {provider}");
+    let (status, title, body) = match h {
+        Hold::Sent => (
+            StatusCode::FORBIDDEN,
+            "No access to this workspace",
+            format!("Signing in with {provider} did not open this workspace. If you should have access, ask the workspace owner to add you, then try again."),
+        ),
+        Hold::SignedOut => (StatusCode::OK, "You are signed out", format!("Sign in with {provider} to open this workspace again.")),
+    };
+    action_page(status, title, &body, &[(manual.as_str(), label.as_str()), ("/?sso=off", "Owner sign-in")])
 }
 
 /// Owner and admin view of the configuration (protected).
@@ -417,14 +550,28 @@ pub fn routes() -> Router<AppState> {
 }
 
 fn page(status: StatusCode, title: &str, body: &str) -> Response {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    action_page(status, title, body, &[])
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// A plain page with links to act on (never a script and never a redirect,
+/// so nothing on it can start another trip by itself).
+fn action_page(status: StatusCode, title: &str, body: &str, actions: &[(&str, &str)]) -> Response {
+    let links: String = actions
+        .iter()
+        .map(|(href, label)| format!("<a href=\"{}\" style='display:inline-block;margin:0 .75rem .5rem 0'>{}</a>", esc(href), esc(label)))
+        .collect();
+    let links = if links.is_empty() { String::new() } else { format!("<p id=actions>{links}</p>") };
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
         Html(format!(
             "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
              <title>{t} · amux</title><body style='font:15px/1.5 system-ui;max-width:30rem;margin:3rem auto;padding:0 1rem'>\
-             <h1 style='font-size:1.3rem'>{t}</h1><p id=msg>{b}</p></body>",
+             <h1 style='font-size:1.3rem'>{t}</h1><p id=msg>{b}</p>{links}</body>",
             t = esc(title),
             b = esc(body)
         )),
@@ -447,14 +594,21 @@ fn redirect_uri(cfg: &Config, headers: &HeaderMap) -> String {
 #[derive(Deserialize, Default)]
 pub struct LoginQuery {
     next: Option<String>,
+    auto: Option<String>,
 }
 
 async fn login(headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
+    let auto = q.auto.as_deref() == Some("1");
     let Some(cfg) = config() else {
         return page(StatusCode::NOT_FOUND, "Single sign-on is not set up", "Ask the owner for an invite link.");
     };
     if !issuer_allowed(&cfg.issuer) {
         return page(StatusCode::SERVICE_UNAVAILABLE, "Single sign-on is misconfigured", "The identity provider must be reached over https.");
+    }
+    if let Step::Stay(h) = step(auto, hold(&headers)) {
+        counters::bump(&counters::AUTO_HELD);
+        tracing::info!(verdict = "sso_auto_held", hold = ?h, "an automatic sign-in found a recent one and stayed on this server");
+        return hold_page(h, &safe_next(q.next.as_deref()), provider_label(&cfg.issuer));
     }
     let d = match discover(&cfg.issuer).await {
         Ok(d) => d,
@@ -481,7 +635,14 @@ async fn login(headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     );
     put_pending(&state, Pending { verifier, nonce, next: safe_next(q.next.as_deref()), redirect_uri: redirect, at: Instant::now() });
     counters::bump(&counters::STARTED);
-    (StatusCode::SEE_OTHER, [(header::LOCATION, url), (header::CACHE_CONTROL, "no-store".to_string())]).into_response()
+    if auto {
+        counters::bump(&counters::AUTO_STARTED);
+    }
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, url), (header::CACHE_CONTROL, "no-store".to_string()), (header::SET_COOKIE, hold_cookie("sent", HOLD_SENT_SECS))],
+    )
+        .into_response()
 }
 
 fn enc(s: &str) -> String {
@@ -513,7 +674,7 @@ async fn refused(state: &AppState, who: &str, reason: &str, detail: &str) -> Res
         "offboarded" => "This account was removed from this workspace.",
         _ => detail,
     };
-    page(StatusCode::FORBIDDEN, "Sign-in refused", body)
+    action_page(StatusCode::FORBIDDEN, "Sign-in refused", body, &[("/sso/login", "Try again"), ("/?sso=off", "Owner sign-in")])
 }
 
 async fn callback(State(state): State<AppState>, Query(q): Query<CallbackQuery>) -> Response {
@@ -638,7 +799,8 @@ pub fn report() -> Value {
         "allow_unverified_email": cfg.as_ref().is_some_and(|c| c.allow_unverified_email),
         "required": required_mode().as_str(),
         "required_env": REQUIRED_ENV,
-        "break_glass": "the owner's own credential (bearer or sign-in door) is never sent to SSO",
+        "break_glass": "the owner's own credential (bearer or sign-in door) is never sent to SSO; /?sso=off serves the dashboard's own sign-in",
+        "auto": usable(),
         "measured": true,
         "n_considered": get(&STARTED),
         "counts": {
@@ -649,6 +811,8 @@ pub fn report() -> Value {
             "mfa_from_provider": get(&MFA_FROM_IDP),
             "required_would_refuse": get(&REQUIRED_WOULD_REFUSE),
             "required_refused": get(&REQUIRED_REFUSED),
+            "auto_started": get(&AUTO_STARTED),
+            "auto_held": get(&AUTO_HELD),
         },
     })
 }
@@ -673,6 +837,152 @@ mod tests {
         assert_eq!(v["provider"], "single sign-on");
         let s = v.to_string();
         assert!(!s.contains("idp.example.com") && !s.contains("client"), "leaked config: {s}");
+    }
+
+    #[test]
+    fn availability_tells_a_signed_out_browser_to_sign_in_on_its_own() {
+        let c = cfg_with("https://hub.example.com");
+        assert_eq!(
+            availability_for(Some(&c), false),
+            json!({"configured": true, "provider": "single sign-on", "signed_in": false, "auto": true})
+        );
+        assert_eq!(availability_for(Some(&c), true)["auto"], json!(false));
+        // Without SSO nothing changes and nothing is said about the browser.
+        assert_eq!(availability_for(None, false), json!({"configured": false}));
+        assert_eq!(availability_for(Some(&cfg_with("http://hub.example.com")), false), json!({"configured": false}));
+    }
+
+    fn with_cookies(cookies: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for c in cookies {
+            h.append(header::COOKIE, c.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn the_hold_cookie_is_read_from_every_cookie_field() {
+        assert_eq!(hold(&with_cookies(&[])), None);
+        assert_eq!(hold(&with_cookies(&["a=1; amux_sso_hold=sent"])), Some(Hold::Sent));
+        // HTTP/2 may send each cookie in its own field.
+        assert_eq!(hold(&with_cookies(&["amux_member=x", "amux_sso_hold=out"])), Some(Hold::SignedOut));
+        assert_eq!(hold(&with_cookies(&["amux_sso_hold=other", "xamux_sso_hold=sent"])), None);
+        assert!(signed_out_cookie().starts_with("amux_sso_hold=out;") && signed_out_cookie().contains("HttpOnly"));
+    }
+
+    fn nav(mode: Option<&str>, dest: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(m) = mode {
+            h.insert("sec-fetch-mode", m.parse().unwrap());
+        }
+        if let Some(d) = dest {
+            h.insert("sec-fetch-dest", d.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn only_a_page_load_is_sent_to_sign_in_never_the_service_worker_or_a_script() {
+        assert!(is_page_load(&nav(Some("navigate"), Some("document"))));
+        assert!(is_page_load(&nav(Some("navigate"), None)));
+        // The service worker's fetch of `/` and the page's own fetches.
+        assert!(!is_page_load(&nav(Some("cors"), Some("empty"))));
+        assert!(!is_page_load(&nav(Some("same-origin"), Some("empty"))));
+        // A frame, and a client that sends no fetch metadata at all.
+        assert!(!is_page_load(&nav(Some("navigate"), Some("iframe"))));
+        assert!(!is_page_load(&nav(None, None)));
+    }
+
+    #[test]
+    fn the_decision_needs_sso_a_signed_out_page_load_and_no_opt_out() {
+        assert!(should_auto(true, false, true, false));
+        assert!(!should_auto(false, false, true, false), "no SSO: the dashboard's own sign-in as before");
+        assert!(!should_auto(true, true, true, false), "signed in");
+        assert!(!should_auto(true, false, false, false), "not a page load");
+        assert!(!should_auto(true, false, true, true), "?sso=off");
+        assert!(opted_out(&"/?sso=off".parse().unwrap()));
+        assert!(opted_out(&"/?a=1&sso=off".parse().unwrap()));
+        assert!(!opted_out(&"/?sso=offx".parse().unwrap()));
+        assert!(!opted_out(&"/".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_automatic_trip_stays_on_this_site() {
+        assert_eq!(auto_href("/"), "/sso/login?auto=1&next=%2F");
+        assert!(auto_href("/messages?x=1").starts_with("/sso/login?auto=1&next=%2Fmessages"));
+        for bad in ["//evil.test", "https://evil.test"] {
+            assert_eq!(auto_href(bad), "/sso/login?auto=1&next=%2F", "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_automatic_trip_that_finds_a_hold_stays_and_a_manual_one_always_goes() {
+        assert_eq!(step(true, None), Step::Provider);
+        assert_eq!(step(true, Some(Hold::Sent)), Step::Stay(Hold::Sent));
+        assert_eq!(step(true, Some(Hold::SignedOut)), Step::Stay(Hold::SignedOut));
+        assert_eq!(step(false, Some(Hold::Sent)), Step::Provider);
+        assert_eq!(step(false, Some(Hold::SignedOut)), Step::Provider);
+    }
+
+    /// A browser walking the cell against a provider that always refuses (the
+    /// hub's 403 page for a viewer or a non-member, which never comes back),
+    /// or that comes back with a session this server does not accept.
+    /// However often the person reloads, it reaches the provider once.
+    #[test]
+    fn a_refusing_provider_never_makes_a_loop() {
+        let mut jar: Option<Hold> = None;
+        let mut trips = 0;
+        let mut pages = Vec::new();
+        for _reload in 0..5 {
+            // GET / : SSO set up, still signed out, a real page load.
+            assert!(should_auto(true, false, true, false));
+            // GET /sso/login?auto=1
+            match step(true, jar) {
+                Step::Provider => {
+                    trips += 1;
+                    jar = Some(Hold::Sent); // set on the way out
+                }
+                Step::Stay(h) => pages.push(h),
+            }
+        }
+        assert_eq!(trips, 1);
+        assert_eq!(pages, vec![Hold::Sent; 4]);
+        // The person can still try again by hand.
+        assert_eq!(step(false, jar), Step::Provider);
+    }
+
+    #[test]
+    fn signing_out_stops_the_provider_from_signing_straight_back_in() {
+        assert_eq!(step(true, hold(&with_cookies(&["amux_sso_hold=out"]))), Step::Stay(Hold::SignedOut));
+    }
+
+    fn body_of(r: Response) -> (StatusCode, HeaderMap, String) {
+        let (parts, body) = r.into_parts();
+        let bytes = futures::executor::block_on(axum::body::to_bytes(body, 1 << 20)).unwrap();
+        (parts.status, parts.headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn the_no_access_page_says_so_and_offers_only_links() {
+        let (status, headers, html) = body_of(hold_page(Hold::Sent, "/board", "single sign-on"));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get(header::LOCATION).is_none(), "a page, never another redirect");
+        assert!(headers.get(header::SET_COOKIE).is_none(), "the hold is not renewed by staying");
+        assert!(html.contains("No access to this workspace"));
+        assert!(html.contains("href=\"/sso/login?next=%2Fboard\""), "{html}");
+        assert!(!html.contains("auto=1"), "the button is the manual trip");
+        assert!(html.contains("href=\"/?sso=off\""));
+        assert!(!html.to_ascii_lowercase().contains("<script") && !html.contains("http-equiv"), "nothing on it leaves by itself");
+        let (status, _, html) = body_of(hold_page(Hold::SignedOut, "/", "Google"));
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("You are signed out") && html.contains("Sign in with Google"));
+    }
+
+    #[test]
+    fn page_text_and_links_are_escaped() {
+        let (_, _, html) = body_of(action_page(StatusCode::OK, "<t>", "a\"b", &[("/x?a=1&b=\"2", "<l>")]));
+        assert!(html.contains("&lt;t&gt;") && html.contains("a&quot;b"));
+        assert!(html.contains("href=\"/x?a=1&amp;b=&quot;2\"") && html.contains("&lt;l&gt;"));
     }
 
     #[test]

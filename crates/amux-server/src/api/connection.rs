@@ -138,6 +138,13 @@ pub async fn sign_out(OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Resp
             .headers_mut()
             .append("set-cookie", HeaderValue::from_static(cookie));
     }
+    // With single sign-on, the next load must not send this browser straight
+    // back to a provider that still holds a session (sso.rs, Hold::SignedOut).
+    if super::sso::usable() {
+        if let Ok(v) = HeaderValue::from_str(&super::sso::signed_out_cookie()) {
+            response.headers_mut().append("set-cookie", v);
+        }
+    }
     response
 }
 async fn status(
