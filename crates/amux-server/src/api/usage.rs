@@ -386,6 +386,8 @@ fn routes_with_probes(probes: UsageProbes) -> Router<AppState> {
         .route("/attribution", axum::routing::get(get_attribution))
         // AMUX-4584: the same numbers as markdown, deterministic, for MDAI.
         .route("/report.md", axum::routing::get(get_usage_report_md))
+        // FHL-807: usage by person and account, for the hub.
+        .route("/by-person", axum::routing::get(super::usage_by_person::get_by_person))
         // Per-account Claude usage history for the account rotator (0129).
         .route("/accounts", axum::routing::get(super::usage_accounts::get_accounts))
         .route(

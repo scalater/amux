@@ -4069,6 +4069,8 @@ pub const SESSION_SCOPED_FIELDS: &[(&str, RenameDisposition)] = &[
     ("cmd_history", RenameDisposition::Migrate),
     ("message_pins", RenameDisposition::Migrate),
     ("token_ledger", RenameDisposition::Migrate),
+    // FHL-807: which account each launch used; follows the lane like its ledger.
+    ("lane_accounts", RenameDisposition::Migrate),
     // Skill invocations are counted per lane on the Skills page; they follow it.
     ("skill_usage", RenameDisposition::Migrate),
     ("tasks", RenameDisposition::Migrate),
