@@ -18,7 +18,10 @@ test('a member sees the needs-you card that waits on them under Waiting on me', 
   const ownerToken = await owner.evaluate(() => (window as any)._AMUX_AUTH_TOKEN as string);
   const ownerHeaders = { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' };
 
-  const email = 'ben@example.test';
+  // One member per run: specs share each project's server and run in
+  // parallel, so a fixed address lets one spec's cleanup remove another's member.
+  const who = `dana-${test.info().parallelIndex}-${test.info().repeatEachIndex}-${Date.now().toString(36)}`;
+  const email = `${who}@example.test`;
   const invite = await request.post('/api/org/invites', {
     headers: ownerHeaders,
     data: { email, scope_level: 'global', grant_host_access: true },
@@ -71,7 +74,7 @@ test('a member sees the needs-you card that waits on them under Waiting on me', 
     await member.evaluate(() => (window as any)._boardApplyView('_waitme'));
     const card = member.locator(`.board-card[data-id="${waiting}"]`).first();
     await expect(card).toBeVisible();
-    await expect(card.locator('.board-card-waits')).toHaveText('waiting on ben');
+    await expect(card.locator('.board-card-waits')).toHaveText(`waiting on ${who}`);
     await expect(member.locator(`.board-card[data-id="${other}"]`)).toHaveCount(0);
   } finally {
     for (const id of cards) await request.delete(`/api/board/${encodeURIComponent(id)}`, { headers: ownerHeaders });
