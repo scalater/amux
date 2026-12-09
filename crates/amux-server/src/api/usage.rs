@@ -247,6 +247,45 @@ pub fn session_reset_of(body: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
         .or_else(|| body.pointer("/five_hour/resets_at").and_then(parse_reset))
 }
 
+/// The plan meter the hub's spend cutoff reads, from a shaped `/api/usage`
+/// body: the highest percent among the plan's limits (session, weekly,
+/// per-model weekly) and when that same window resets. `null` when the plan
+/// could not be read: unknown stays unknown, never 0% used.
+pub fn plan_meter(body: &Value) -> Value {
+    if body.get("available") != Some(&json!(true)) {
+        return Value::Null;
+    }
+    let mut windows: Vec<(f64, Option<&Value>)> = body
+        .get("limits")
+        .and_then(Value::as_array)
+        .map(|ls| {
+            ls.iter()
+                .filter_map(|l| Some((l.get("percent")?.as_f64()?, l.get("resets_at"))))
+                .collect()
+        })
+        .unwrap_or_default();
+    if windows.is_empty() {
+        for key in ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"] {
+            if let Some(w) = body.get(key) {
+                if let Some(p) = w.get("utilization").and_then(Value::as_f64) {
+                    windows.push((p, w.get("resets_at")));
+                }
+            }
+        }
+    }
+    let Some((pct, reset)) = windows
+        .into_iter()
+        .filter(|(p, _)| p.is_finite())
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
+        return Value::Null;
+    };
+    let resets_at = reset
+        .and_then(parse_reset)
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    json!({"percent_used": pct.clamp(0.0, 1000.0), "resets_at": resets_at})
+}
+
 /// Pull the `session` window's percent out of a shaped usage body.
 ///
 /// The `limits` array is the shape `/api/usage` already returns; `kind` is the
@@ -2192,6 +2231,34 @@ mod tests {
     /// The real endpoint's success body, built from the live response SHAPE
     /// (both the top-level windows and the `limits[]` array Anthropic sends
     /// together). Numbers are invented; no credential is involved.
+    #[test]
+    fn plan_meter_reports_the_closest_window_to_the_cut() {
+        let body = json!({"available": true, "limits": [
+            {"kind": "session", "percent": 34.4, "resets_at": "2026-08-09T18:00:00Z"},
+            {"kind": "weekly_all", "percent": 71.6, "resets_at": "2026-08-12T00:00:00+00:00"},
+            {"kind": "weekly_model", "percent": 12, "resets_at": 1786302000}]});
+        assert_eq!(plan_meter(&body), json!({"percent_used": 71.6, "resets_at": "2026-08-12T00:00:00Z"}));
+        let epoch = json!({"available": true, "limits": [{"kind": "session", "percent": 101, "resets_at": 1786302000}]});
+        assert_eq!(plan_meter(&epoch)["resets_at"], json!("2026-08-09T19:00:00Z"));
+        assert_eq!(plan_meter(&epoch)["percent_used"], json!(101.0));
+    }
+
+    #[test]
+    fn plan_meter_falls_back_to_the_top_level_windows() {
+        let body = json!({"available": true,
+            "five_hour": {"utilization": 3.0, "resets_at": "2026-08-09T19:00:00+00:00"},
+            "seven_day": {"utilization": 55.5, "resets_at": null}});
+        assert_eq!(plan_meter(&body), json!({"percent_used": 55.5, "resets_at": null}));
+    }
+
+    #[test]
+    fn plan_meter_is_null_when_nothing_was_measured() {
+        assert_eq!(plan_meter(&json!({"available": false, "limits": [{"kind": "session", "percent": 50}]})), Value::Null);
+        assert_eq!(plan_meter(&json!({"available": true, "limits": []})), Value::Null);
+        assert_eq!(plan_meter(&json!({})), Value::Null);
+        assert_eq!(plan_meter(&json!({"available": true, "limits": [{"kind": "session"}]})), Value::Null);
+    }
+
     #[test]
     fn session_reset_reads_the_limits_array_then_five_hour_then_nothing() {
         let body = live_shaped_body();

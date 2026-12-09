@@ -1328,7 +1328,7 @@ pub(crate) fn tool_defs() -> Value {
             "id": {"type": "string"}, "answer": {"type": "string", "minLength": 1, "maxLength": 8000}}},
          "annotations": rw},
         {"name": "usage_summary", "title": "Usage by person",
-         "description": "Tokens and cost in the last window_hours, one row per person, account (project or requester), provider and model, heaviest first. A person is member:<email>; an empty person is usage nobody can be named for.",
+         "description": "Tokens and cost in the last window_hours, one row per person, account (project or requester), provider and model, heaviest first. A person is member:<email>; an empty person is usage nobody can be named for. meter is the subscription plan's highest window: percent_used and resets_at (UTC); absent when the plan cannot be read.",
          "inputSchema": {"type": "object", "properties": {
             "window_hours": {"type": "integer", "minimum": 1, "maximum": 720, "description": "Window in hours (default 24)"}}},
          "annotations": ro},
@@ -1640,9 +1640,17 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
                     _ => return tool_err("window_hours must be an integer from 1 to 720"),
                 },
             };
-            let (code, v) = local(state, who, g, reqwest::Method::GET, &format!("/api/usage/by-person?hours={hours}"), None).await;
+            let (code, mut v) = local(state, who, g, reqwest::Method::GET, &format!("/api/usage/by-person?hours={hours}"), None).await;
             if code != 200 {
                 return tool_result(json!({"status": code, "response": v}), true);
+            }
+            // The plan meter rides along for the hub's spend cutoff. It comes from the
+            // cached usage probe, so a pull adds no call to the provider. Unknown is left
+            // out, never sent as 0 or null: the hub reads a missing meter as "no cut".
+            let (ucode, usage) = local(state, who, g, reqwest::Method::GET, "/api/usage", None).await;
+            let meter = if ucode == 200 { super::usage::plan_meter(&usage) } else { Value::Null };
+            if !meter.is_null() {
+                v["meter"] = meter;
             }
             tool_result(v, false)
         }
