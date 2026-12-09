@@ -173,12 +173,13 @@ fn fail(status: u16, detail: &str, scim_type: Option<&str>) -> Value {
 fn user_json(conn: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
     conn.query_row(
         "SELECT m.id, m.email, COALESCE(m.name,''), m.joined_at, m.offboarded_at, COALESCE(m.external_id,''), \
-                COALESCE(t.id,''), COALESCE(t.name,'') \
+                COALESCE(t.id,''), COALESCE(t.name,''), COALESCE(m.role,'member') \
          FROM org_members m LEFT JOIN org_teams t ON t.id=m.team_id WHERE m.id=?1",
         [id],
         |r| {
             let (id, email, name, joined, off, ext, tid, tname): (String, String, String, i64, Option<i64>, String, String, String) =
                 (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+            let role: String = r.get(8)?;
             let mut u = json!({
                 "schemas": [USER_SCHEMA],
                 "id": id,
@@ -188,6 +189,7 @@ fn user_json(conn: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
                 "emails": [{"value": email, "primary": true, "type": "work"}],
                 "active": off.is_none(),
                 "groups": if tid.is_empty() { json!([]) } else { json!([{"value": tid, "display": tname}]) },
+                "roles": [{"value": role, "primary": true}],
                 "meta": {"resourceType": "User", "created": iso(joined), "location": format!("/scim/v2/Users/{id}")},
             });
             if !ext.is_empty() {
@@ -271,6 +273,20 @@ fn display_name(body: &Value) -> Option<String> {
         .map(|n| n.chars().take(80).collect())
 }
 
+/// The person's role from the SCIM core `roles` attribute (RFC 7643 4.1.2):
+/// the primary entry, else the first; `admin`, `member` or `auditor`. `None`
+/// when absent, so a client that never sends roles changes nothing.
+pub fn scim_role(v: &Value) -> Option<Result<String, String>> {
+    let arr = v.as_array()?;
+    let pick = arr.iter().find(|r| truthy(&r["primary"]) == Some(true)).or_else(|| arr.first())?;
+    let role = pick["value"].as_str().or_else(|| pick.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    Some(if matches!(role.as_str(), "admin" | "member" | "auditor") {
+        Ok(role)
+    } else {
+        Err(format!("roles value {role:?} is not admin, member or auditor"))
+    })
+}
+
 /// The new person's starting team: `AMUX_SCIM_DEFAULT_TEAM`, or none.
 fn default_team(conn: &Connection) -> rusqlite::Result<Option<String>> {
     let Some(t) = std::env::var("AMUX_SCIM_DEFAULT_TEAM").ok().filter(|t| !t.trim().is_empty()) else {
@@ -294,13 +310,18 @@ pub fn create_user(conn: &Connection, token_id: &str, body: &Value) -> rusqlite:
     let (level, scope) = if team.is_some() { ("global", "") } else { ("worker", UNASSIGNED) };
     let at = now();
     let active = truthy(&body["active"]).unwrap_or(true);
+    let role = match scim_role(&body["roles"]) {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => return Ok(fail(400, &e, Some("invalidValue"))),
+        None => "member".to_string(),
+    };
     conn.execute(
         "INSERT INTO org_members (id,email,name,role,joined_at,scope_level,scope_name,team_id,external_id,provisioned_by,offboarded_at,offboarded_by) \
-         VALUES (?1,?2,?3,'member',?4,?5,?6,?7,?8,?9,?10,?11)",
+         VALUES (?1,?2,?3,?12,?4,?5,?6,?7,?8,?9,?10,?11)",
         rusqlite::params![
             id, email, name, at, level, scope, team.unwrap_or_default(),
             body["externalId"].as_str(), actor(token_id),
-            (!active).then_some(at), (!active).then(|| actor(token_id)),
+            (!active).then_some(at), (!active).then(|| actor(token_id)), role,
         ],
     )?;
     record(conn, token_id, "scim_user_created", &format!("member:{email}"), if active { "applied" } else { "applied_inactive" });
@@ -314,6 +335,8 @@ pub struct UserChange {
     pub name: Option<String>,
     pub external_id: Option<String>,
     pub user_name: Option<String>,
+    /// From SCIM `roles`: admin, member or auditor.
+    pub role: Option<String>,
 }
 
 /// Read a SCIM PatchOp (Okta and Entra spellings both) into one change.
@@ -338,6 +361,7 @@ pub fn patch_user_change(body: &Value) -> Result<UserChange, String> {
                 "name" => c.name = display_name(&json!({"name": v})),
                 "externalId" => c.external_id = v.as_str().map(str::to_string),
                 "userName" => c.user_name = v.as_str().map(|s| s.trim().to_ascii_lowercase()),
+                "roles" => c.role = scim_role(&v).transpose()?,
                 _ => {} // attributes amux does not keep are ignored, as RFC 7644 3.5.2 allows
             }
         }
@@ -361,6 +385,12 @@ fn apply_user_change(conn: &Connection, token_id: &str, id: &str, c: &UserChange
     }
     if let Some(x) = &c.external_id {
         conn.execute("UPDATE org_members SET external_id=?1 WHERE id=?2", rusqlite::params![x, id])?;
+    }
+    if let Some(r) = &c.role {
+        let n = conn.execute("UPDATE org_members SET role=?1 WHERE id=?2 AND COALESCE(role,'member')<>?1", rusqlite::params![r, id])?;
+        if n > 0 {
+            record(conn, token_id, "scim_user_role_set", &format!("member:{email}"), r);
+        }
     }
     let mut deactivate = false;
     match (c.active, off.is_some()) {
@@ -487,8 +517,14 @@ async fn user_put(State(state): State<AppState>, headers: HeaderMap, AxPath(id):
         name: display_name(&b),
         external_id: b["externalId"].as_str().map(str::to_string),
         user_name: b["userName"].as_str().map(|s| s.trim().to_ascii_lowercase()),
+        role: None,
     };
-    user_change(state, headers, id, Ok(change)).await
+    let change = match scim_role(&b["roles"]) {
+        Some(Ok(r)) => Ok(UserChange { role: Some(r), ..change }),
+        Some(Err(e)) => Err(e),
+        None => Ok(change),
+    };
+    user_change(state, headers, id, change).await
 }
 
 async fn user_delete(State(state): State<AppState>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Response {
@@ -908,6 +944,28 @@ mod tests {
         let rename = json!({"Operations": [{"op": "replace", "path": "displayName", "value": "Bea"}]});
         assert_eq!(patch_user_change(&rename).unwrap().name.as_deref(), Some("Bea"));
         assert!(patch_user_change(&json!({"Operations": [{"op": "remove", "path": "active"}]})).is_err());
+    }
+
+    #[test]
+    fn roles_set_the_members_role_and_bad_values_are_refused() {
+        assert_eq!(scim_role(&json!([{"value": "admin", "primary": true}])), Some(Ok("admin".into())));
+        assert_eq!(scim_role(&json!([{"value": "member"}, {"value": "Admin", "primary": true}])), Some(Ok("admin".into())));
+        assert_eq!(scim_role(&json!(null)), None, "no roles, no change");
+        assert!(matches!(scim_role(&json!([{"value": "owner"}])), Some(Err(_))), "owner is never granted over SCIM");
+        let c = db();
+        let v = create_user(&c, "t1", &json!({"userName": "a@x.io", "roles": [{"value": "admin"}]})).unwrap();
+        assert_eq!(v["body"]["roles"][0]["value"], "admin");
+        let id = v["body"]["id"].as_str().unwrap().to_string();
+        let bad = create_user(&c, "t1", &json!({"userName": "b@x.io", "roles": [{"value": "root"}]})).unwrap();
+        assert_eq!(bad["error"]["status"], 400);
+        let patch = json!({"Operations": [{"op": "replace", "path": "roles", "value": [{"value": "member"}]}]});
+        let change = patch_user_change(&patch).unwrap();
+        assert_eq!(change.role.as_deref(), Some("member"));
+        apply_user_change(&c, "t1", &id, &change).unwrap();
+        let role: String = c.query_row("SELECT role FROM org_members WHERE id=?1", [&id], |r| r.get(0)).unwrap();
+        assert_eq!(role, "member");
+        let plain = create_user(&c, "t1", &json!({"userName": "c@x.io"})).unwrap();
+        assert_eq!(plain["body"]["roles"][0]["value"], "member", "default stays member");
     }
 
     #[test]

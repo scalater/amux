@@ -194,6 +194,122 @@ fn extra_redirects() -> String {
     std::env::var("AMUX_MCP_REDIRECT_ALLOW").unwrap_or_default()
 }
 
+/// True only for a callback the operator listed in `AMUX_MCP_REDIRECT_ALLOW`
+/// (an `https://` prefix), never for ChatGPT, loopback or the built-in ones.
+/// Only such a callback may be approved from the authorize page by an admin
+/// member's explicit click: the operator chose to trust that remote client
+/// (for example the factory hub's cell connection).
+pub(crate) fn operator_listed_callback(uri: &str, extra: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(uri) else {
+        return false;
+    };
+    if u.fragment().is_some() || !u.username().is_empty() || u.scheme() != "https" {
+        return false;
+    }
+    extra
+        .split(',')
+        .map(str::trim)
+        .filter(|p| p.starts_with("https://") && p.len() > "https://x/".len())
+        .any(|p| uri.starts_with(p))
+}
+
+/// Who may approve, with an explicit click on the authorize page, a request
+/// whose callback the operator listed: a verified member with the admin role
+/// (signed in through the hub, no worker origin) or the owner's own session.
+/// Returns the actor recorded in the audit. Plain members, workers and
+/// anonymous browsers get `None`.
+pub(crate) fn page_approver(headers: &HeaderMap, owner_session_valid: bool) -> Option<String> {
+    if headers.get("x-amux-worker").is_some() {
+        return None;
+    }
+    if super::org::local_member_is_admin(headers) {
+        let actor = super::org::local_member_actor(headers)?;
+        if let Some(sess) = headers.get("x-amux-session") {
+            if sess.to_str().ok() != Some(actor) {
+                return None;
+            }
+        }
+        return Some(actor.to_string());
+    }
+    if super::org::is_verified_local_member(headers) {
+        return None;
+    }
+    owner_session_valid.then(|| "owner".to_string())
+}
+
+/// The request a page approval acts on: still pending, the poll secret of the
+/// page that shows it, and a callback the operator listed.
+pub(crate) fn db_page_approvable(c: &Connection, id: &str, poll_secret: &str, extra: &str) -> rusqlite::Result<bool> {
+    let row: Option<(String, String, String)> = c
+        .query_row("SELECT status, poll_hash, redirect_uri FROM chatgpt_oauth_requests WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
+    let Some((status, poll_hash, redirect_uri)) = row else {
+        return Ok(false);
+    };
+    Ok(status == "pending"
+        && super::auth::constant_time_eq(poll_hash.as_bytes(), sha256_hex(poll_secret).as_bytes())
+        && operator_listed_callback(&redirect_uri, extra))
+}
+
+/// Same-origin check for the page's approve POST: the browser's `Origin`
+/// must be this server's public base. SameSite=Lax already keeps a
+/// cross-site POST from carrying the member cookie; this closes the rest.
+fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
+    let base = public_base(headers, uri);
+    headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.trim_end_matches('/') == base.trim_end_matches('/'))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct PageApproveBody {
+    id: String,
+    k: String,
+}
+
+/// `POST /oauth/authorize/approve`: the explicit "Approve" click on the
+/// authorize page. Only for an admin member or the owner's session, only for
+/// a pending request of an operator-listed callback, only from this origin.
+/// The grant is the workspace's (not bound to the clicking member), because
+/// an operator-listed client such as the hub connection must outlive any one
+/// person; who clicked is in the audit and the log.
+async fn page_approve(State(state): State<AppState>, headers: HeaderMap, uri: Uri, Json(b): Json<PageApproveBody>) -> Response {
+    let refuse = |why: &'static str| {
+        tracing::warn!(target: "amux::chatgpt_app", verdict = "chatgpt_page_approve_refused", why, request = %b.id,
+            measured = true, n_considered = 1, "chatgpt app: an approval from the authorize page was refused");
+        audit(json!({"ts": now_f64(), "event": "page_approve_refused", "request": b.id, "why": why}));
+        (StatusCode::FORBIDDEN, Json(json!({"ok": false, "error": why}))).into_response()
+    };
+    if !same_origin(&headers, &uri) {
+        return refuse("cross_origin");
+    }
+    let owner_session_valid = super::static_files::owner_session_status(&state, &headers) == "valid";
+    let Some(actor) = page_approver(&headers, owner_session_valid) else {
+        return refuse("not_an_admin");
+    };
+    let (id, k, extra, now) = (b.id.clone(), b.k.clone(), extra_redirects(), now_f64());
+    let done = write_ret(&state, move |c| {
+        if !db_page_approvable(c, &id, &k, &extra)? {
+            return Ok(false);
+        }
+        db_approve(c, &id, None, now)
+    })
+    .await;
+    match done {
+        Ok(true) => {
+            audit(json!({"ts": now_f64(), "event": "grant_approved", "request": b.id, "approved_by": actor, "via": "authorize_page"}));
+            tracing::warn!(target: "amux::chatgpt_app", verdict = "chatgpt_page_approved", request = %b.id, approved_by = %actor,
+                measured = true, n_considered = 1, "chatgpt app: an admin approved an operator-listed connection on the authorize page");
+            Json(json!({"ok": true, "status": "approved"})).into_response()
+        }
+        Ok(false) => refuse("not_approvable"),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok": false, "error": e.to_string()}))).into_response(),
+    }
+}
+
 /// The public origin this request was addressed to. The tunnel relay stamps
 /// `x-amux-public-base` (after stripping any inbound copy); otherwise it is
 /// the host the client used: the `Host` header on HTTP/1.1, the `:authority`
@@ -625,6 +741,7 @@ pub fn public_routes() -> Router<AppState> {
         .route("/oauth/register", post(register))
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/authorize/status", get(authorize_status))
+        .route("/oauth/authorize/approve", post(page_approve))
         .route("/oauth/token", post(token))
         .route("/mcp", post(mcp).get(mcp_not_allowed).delete(mcp_not_allowed))
 }
@@ -870,14 +987,34 @@ async fn authorize(State(state): State<AppState>, headers: HeaderMap, uri: Uri, 
     // same-device callback, the only kind a member's sign-in can approve.
     let sign_in = (super::sso::configured() && headers.get(RELAY_HEADER).is_none() && same_device)
         .then(|| sso_sign_in_link(q.as_deref()));
-    let body = pending_body(&client_name, &scope, &user_code, &id, &poll_secret, sign_in.as_deref());
+    // An admin member (or the owner's session) may approve an operator-listed
+    // callback right here with one explicit click; everyone else sees the code.
+    let approve_here = operator_listed_callback(&redirect_uri, &extra_redirects())
+        && page_approver(&headers, owner_session_valid).is_some();
+    let body = pending_body(&client_name, &scope, &user_code, &id, &poll_secret, sign_in.as_deref(), approve_here);
     html_page("Approve amux connection", &body)
 }
 
 /// The code page. `sign_in` is the `/sso/login?next=...` link offered to team
 /// members; the owner's code below it stays the break-glass path.
-pub(crate) fn pending_body(client_name: &str, scope: &str, user_code: &str, id: &str, poll_secret: &str, sign_in: Option<&str>) -> String {
+pub(crate) fn pending_body(client_name: &str, scope: &str, user_code: &str, id: &str, poll_secret: &str, sign_in: Option<&str>, approve_here: bool) -> String {
     let esc = crate::integrations::email::html_escape;
+    let approve = if approve_here {
+        format!(
+            "<p><button id=ap style='background:#2f6feb;color:#fff;border:0;padding:10px 18px;border-radius:6px;\
+             font-weight:600;cursor:pointer'>Approve</button> <span class=dim id=ae></span></p>\
+             <p class=dim>You are an admin of this amux. Approve only if you just started this connection.</p>\
+             <script>(function(){{var b=document.getElementById('ap');var p=location.pathname.replace(/oauth\\/authorize$/,'');\
+             b.onclick=function(){{b.disabled=true;fetch(p+'oauth/authorize/approve',{{method:'POST',cache:'no-store',\
+             headers:{{'content-type':'application/json'}},body:JSON.stringify({{id:'{id}',k:'{k}'}})}}).then(function(r){{\
+             return r.json()}}).then(function(d){{if(!d.ok){{b.disabled=false;document.getElementById('ae').textContent='Not approved: '+(d.error||'error')}}}})\
+             .catch(function(){{b.disabled=false}})}}}})()</script>",
+            id = id,
+            k = poll_secret,
+        )
+    } else {
+        String::new()
+    };
     let member = sign_in
         .map(|href| {
             format!(
@@ -890,13 +1027,14 @@ pub(crate) fn pending_body(client_name: &str, scope: &str, user_code: &str, id: 
         })
         .unwrap_or_default();
     format!(
-        "<h2>Approve in amux</h2><p>{who} wants to use your amux ({scope}).</p>{member}\
+        "<h2>Approve in amux</h2><p>{who} wants to use your amux ({scope}).</p>{approve}{member}\
          <p>Open amux on a device you own, go to <b>Settings &gt; ChatGPT</b>, and approve this code:</p>\
          <p><code>{code}</code></p><p class=dim id=s>Waiting for approval. This page continues by itself.</p>\
          <script>(function(){{var u='oauth/authorize/status?id={id}&k={k}';var p=location.pathname.replace(/oauth\\/authorize$/,'');\
          function t(){{fetch(p+u,{{cache:'no-store'}}).then(function(r){{return r.json()}}).then(function(d){{\
          if(d.redirect){{location.replace(d.redirect);return}}if(d.status!=='pending'){{document.getElementById('s').textContent=d.message||d.status;return}}\
          setTimeout(t,2000)}}).catch(function(){{setTimeout(t,4000)}})}}t()}})()</script>",
+        approve = approve,
         who = esc(if client_name.is_empty() { "A ChatGPT connector" } else { client_name }),
         scope = esc(scope),
         code = esc(user_code),
@@ -1643,6 +1781,59 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
+    const HUB_CB: &str = "https://hub.example.com/api/cells/oauth/callback";
+
+    #[test]
+    fn only_operator_listed_https_callbacks_can_be_approved_on_the_page() {
+        let extra = "https://hub.example.com/api/cells/oauth/callback";
+        assert!(operator_listed_callback(HUB_CB, extra));
+        assert!(!operator_listed_callback(HUB_CB, ""), "nothing listed, nothing approvable here");
+        assert!(!operator_listed_callback("https://chatgpt.com/connector_platform_oauth_redirect", extra), "ChatGPT keeps the owner's code");
+        assert!(!operator_listed_callback("http://localhost:9/cb", extra), "loopback has its own same-device path");
+        assert!(!operator_listed_callback("https://evil.example.com/api/cells/oauth/callback", extra));
+        assert!(!operator_listed_callback(&format!("{HUB_CB}#frag"), extra));
+    }
+
+    #[test]
+    fn only_an_admin_member_or_the_owner_session_may_click_approve() {
+        let admin = crate::api::org::test_member_headers("lead@x.io", true);
+        assert_eq!(page_approver(&admin, false).as_deref(), Some("member:lead@x.io"));
+        let plain = crate::api::org::test_member_headers("dev@x.io", false);
+        assert_eq!(page_approver(&plain, false), None, "a plain member never approves");
+        assert_eq!(page_approver(&plain, true), None, "a member cookie is not the owner's session");
+        let mut worker = crate::api::org::test_member_headers("lead@x.io", true);
+        worker.insert("x-amux-worker", HeaderValue::from_static("mh-dev"));
+        assert_eq!(page_approver(&worker, false), None, "workers never approve");
+        let mut other = crate::api::org::test_member_headers("lead@x.io", true);
+        other.insert("x-amux-session", HeaderValue::from_static("mh-dev"));
+        assert_eq!(page_approver(&other, false), None, "a session that is not the member's own is a worker");
+        assert_eq!(page_approver(&HeaderMap::new(), true).as_deref(), Some("owner"));
+        assert_eq!(page_approver(&HeaderMap::new(), false), None);
+    }
+
+    #[test]
+    fn a_page_approval_needs_the_pages_secret_a_pending_request_and_a_listed_callback() {
+        let (_d, c) = conn();
+        let cid = db_register_client(&c, "factory-hub", &[HUB_CB.to_string()], 1.0).unwrap();
+        let (id, _) = db_create_request(&c, &cid, HUB_CB, CHALLENGE, "amux:read amux:write", "r", "", "k", 1.0).unwrap();
+        assert!(!db_page_approvable(&c, &id, "wrong", HUB_CB).unwrap());
+        assert!(!db_page_approvable(&c, &id, "k", "").unwrap(), "the callback must be listed now, not only at registration");
+        assert!(db_page_approvable(&c, &id, "k", HUB_CB).unwrap());
+        assert!(db_approve(&c, &id, None, 2.0).unwrap());
+        assert!(!db_page_approvable(&c, &id, "k", HUB_CB).unwrap(), "approved once, never again");
+        let cid2 = db_register_client(&c, "other", &["http://localhost/cb".to_string()], 1.0).unwrap();
+        let (id2, _) = db_create_request(&c, &cid2, "http://localhost/cb", CHALLENGE, "amux:read", "r", "", "k", 1.0).unwrap();
+        assert!(!db_page_approvable(&c, &id2, "k", HUB_CB).unwrap());
+    }
+
+    #[test]
+    fn the_code_page_shows_approve_only_when_asked() {
+        let with = pending_body("factory-hub", "amux:read", "AB12-CD34", "cg-1", "k", None, true);
+        assert!(with.contains("id=ap") && with.contains("oauth/authorize/approve") && with.contains("AB12-CD34"), "{with}");
+        let without = pending_body("factory-hub", "amux:read", "AB12-CD34", "cg-1", "k", None, false);
+        assert!(!without.contains("oauth/authorize/approve"));
+    }
+
     fn conn() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let c = Connection::open(dir.path().join("t.db")).unwrap();
@@ -2077,9 +2268,9 @@ mod tests {
         let next = super::super::fs::parse_qs(link.split_once('?').unwrap().1).into_iter().find(|(k, _)| k == "next").unwrap().1;
         assert_eq!(super::super::sso::safe_next(Some(&next)), format!("/oauth/authorize?{q}"));
 
-        let with = pending_body("ChatGPT", "amux:read", "AB12-CD34", "cg-1", "k", Some(&link));
+        let with = pending_body("ChatGPT", "amux:read", "AB12-CD34", "cg-1", "k", Some(&link), false);
         assert!(with.contains("href='/sso/login?next=") && with.contains("AB12-CD34"), "the owner's code stays: {with}");
-        let without = pending_body("ChatGPT", "amux:read", "AB12-CD34", "cg-1", "k", None);
+        let without = pending_body("ChatGPT", "amux:read", "AB12-CD34", "cg-1", "k", None, false);
         assert!(!without.contains("/sso/login") && without.contains("AB12-CD34"));
     }
 
