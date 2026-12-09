@@ -52132,6 +52132,20 @@ function _issueRowHTML(item, opts) {
 // FHL-788B: people on cards are `member:<email>` or the owner label.
 function _personFull(p) { return String(p || '').replace(/^member:/, ''); }
 function _personShort(p) { const f = _personFull(p); const at = f.indexOf('@'); return at > 0 ? f.slice(0, at) : f; }
+// The human a card belongs to, read-only, for the card detail header and its
+// Details facts. The editable assignee and Hand over stay in the Edit tab
+// (_bdRenderAssignee); this is the line everyone who can open the card sees.
+const _BD_NO_ASSIGNEE = 'Nobody assigned';
+const _BD_NO_REQUESTER = 'Not recorded';
+function _bdCardPeople(item) {
+  const assignee = item && item.assignee ? _personFull(item.assignee) : '';
+  const requester = item && item.requester ? _personFull(item.requester) : '';
+  return {
+    assignee, requester,
+    assigneeText: assignee || _BD_NO_ASSIGNEE,
+    requesterText: requester || _BD_NO_REQUESTER,
+  };
+}
 
 function _renderBoardCard(item) {
   const groups = item.tags || [];
@@ -53967,6 +53981,9 @@ function _bdRenderMeta(item) {
   if (!meta || !item) return;
   const parts = [];
   if (item.type) parts.push('Type ' + esc(item.type));
+  const people = _bdCardPeople(item);
+  parts.push('<span class="bd-fact-assignee">Assigned to ' + (people.assignee ? esc(people.assignee) : '<em>' + esc(people.assigneeText) + '</em>') + '</span>');
+  if (people.requester) parts.push('<span class="bd-fact-requester">Requested by ' + esc(people.requester) + '</span>');
   if (item.creator) parts.push('From ' + esc(item.creator));
   if (item.created) parts.push('Created ' + timeAgo(item.created));
   if (item.updated && item.updated !== item.created) parts.push('Updated ' + timeAgo(item.updated));
@@ -71275,6 +71292,15 @@ function _bdFilterSections(tab) {
     if (tab !== 'preview' && !section.hidden && section.tagName === 'DETAILS') section.open = true;
   });
 }
+function _bdPeopleCells(item) {
+  const p = _bdCardPeople(item);
+  const cell = (cls, label, value, empty) => '<div class="' + cls + '"><span>' + label + '</span>'
+    + '<b' + (empty ? ' class="bd-person-empty"' : ' title="' + esc(value) + '"') + '>'
+    // A long address wraps at the @ before it splits a word.
+    + esc(value).replace('@', '<wbr>@') + '</b></div>';
+  return cell('bd-prop-assignee', 'Assigned to', p.assigneeText, !p.assignee)
+    + cell('bd-prop-requester', 'Requested by', p.requesterText, !p.requester);
+}
 function _bdEnhanceRecord(item) {
   const meta = document.getElementById('bd-meta');
   const summary = document.getElementById('bd-record-summary');
@@ -71285,7 +71311,7 @@ function _bdEnhanceRecord(item) {
     + '<div class="bd-record-properties"><div><span>Owner</span>'
     + (item.session ? '<button class="bd-owner-link" onclick="closeBoardDetail();openPeek(\'' + escJs(item.session) + '\')"><span class="bd-avatar">'
       + esc(owner.slice(0, 2).toUpperCase()) + '</span>' + esc(owner) + '</button>' : '<b>' + esc(owner) + '</b>')
-    + '</div><div><span>Due date</span><b>' + esc(item.due || 'No due date') + '</b></div><div><span>Epic</span>'
+    + '</div>' + _bdPeopleCells(item) + '<div><span>Due date</span><b>' + esc(item.due || 'No due date') + '</b></div><div><span>Epic</span>'
     + (item.epic ? _bdTaskLink(item.epic, '') : '<b>No epic linked</b>') + '</div></div>';
   if (!meta) return;
   const evidence = String(item.evidence || '').trim();
