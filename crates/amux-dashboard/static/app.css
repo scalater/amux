@@ -7551,11 +7551,13 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
 .bd-record-tags { display:flex; flex-wrap:wrap; gap:var(--space-1-5); margin-bottom:var(--space-4); }
 .bd-record-tags > span { border-radius:var(--radius-xl); padding:var(--space-1-5) var(--space-2-5); font-size:var(--fs-base); }
 .bd-type-chip { color:var(--accent); background:var(--card); border:1px solid var(--border); }
-.bd-record-properties { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr); background:var(--card); border:1px solid var(--border); border-radius:var(--radius-3xl); padding:var(--space-3-5) 0; margin:0 0 var(--space-4); }
+.bd-record-properties { display:grid; grid-template-columns:minmax(0,1.4fr) repeat(4, minmax(0,1fr)); background:var(--card); border:1px solid var(--border); border-radius:var(--radius-3xl); padding:var(--space-3-5) 0; margin:0 0 var(--space-4); }
 .bd-record-properties > div { min-width:0; padding:0 var(--space-4); border-right:1px solid var(--border); display:flex; flex-direction:column; gap:var(--space-2); }
 .bd-record-properties > div:last-child { border:0; }
 .bd-record-properties > div > span { font-size:var(--fs-sm); color:var(--dim); }
 .bd-record-properties b { font-size:var(--fs-lg); font-weight:500; }
+.bd-prop-assignee b, .bd-prop-requester b { overflow-wrap:anywhere; }
+.bd-record-properties b.bd-person-empty { color:var(--dim); font-style:italic; }
 .bd-owner-link { display:flex; align-items:center; gap:var(--space-2); background:none; color:var(--text); border:0; padding:0; min-height:36px; text-align:left; overflow-wrap:anywhere; cursor:pointer; }
 .bd-avatar { display:inline-flex; align-items:center; justify-content:center; border-radius:var(--radius-round); width:30px; height:30px; flex-shrink:0; color:var(--accent); background:var(--card); font-size:var(--fs-2xs); font-weight:700; }
 #board-detail-overlay .board-detail-status-row { overflow-x:auto; flex-wrap:nowrap; padding:0 0 var(--space-3); gap:var(--space-1-5); }
@@ -7593,6 +7595,8 @@ input.mdai-edge-path-input:focus { border-color: var(--accent); box-shadow: 0 0 
   #board-detail-overlay .board-detail-title-input { font-size:var(--fs-5xl); }
   .bd-record-properties { grid-template-columns:1fr 1fr; padding:var(--space-3) 0; }
   .bd-record-properties > div { padding:0 var(--space-3); }
+  .bd-record-properties > div:nth-child(2n) { border-right:0; }
+  .bd-record-properties > div:nth-child(n+3):not(:last-child) { margin-top:var(--space-3); }
   .bd-record-properties > div:last-child { grid-column:1/-1; border-top:1px solid var(--border); padding-top:var(--space-2-5); margin-top:var(--space-3); }
   #board-detail-overlay .board-detail-status-btn { min-height:44px; }
 }
