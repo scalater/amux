@@ -59,6 +59,14 @@ test('a card handed to a member shows that member on the card face', async ({ pa
     const face = owner.locator(`.board-card[data-id="${cardId}"] .board-card-assignee`).first();
     await expect(face).toHaveText(who);
     await expect(face).toHaveAttribute('title', new RegExp(email.replace(/\./g, '\\.')));
+
+    // The card detail names the same member in its header box, read-only,
+    // without opening Edit; the Details facts repeat it.
+    await owner.evaluate((id) => (window as any).openBoardDetail(id), cardId);
+    const header = owner.locator('#bd-record-summary .bd-record-properties');
+    await expect(header.locator('.bd-prop-assignee b')).toHaveText(email);
+    await expect(header.locator('.bd-prop-requester')).toContainText('Requested by');
+    await expect(owner.locator('#bd-meta .bd-fact-assignee')).toHaveText(`Assigned to ${email}`);
   } finally {
     if (cardId) await request.delete(`/api/board/${encodeURIComponent(cardId)}`, { headers: ownerHeaders });
     const members = await (await request.get('/api/org/members', { headers: ownerHeaders })).json().catch(() => []);
