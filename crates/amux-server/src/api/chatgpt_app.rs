@@ -1314,7 +1314,9 @@ pub(crate) fn tool_defs() -> Value {
          "inputSchema": {"type": "object", "required": ["title"], "properties": {
             "title": {"type": "string", "maxLength": 300}, "desc": {"type": "string", "maxLength": 8000},
             "session": {"type": "string", "description": "Worker that owns the card"},
-            "status": {"type": "string", "enum": ["backlog", "todo"]}}},
+            "status": {"type": "string", "enum": ["backlog", "todo"]},
+            "type": {"type": "string", "enum": ADD_CARD_TYPES,
+                "description": "Kind of work (default code). The board derives the card's gates from it: a code card needs a merged change to close. Use chore, investigation, doc, research or ops for work with no code change."}}},
          "annotations": rw},
         {"name": "update_card_status", "title": "Move a board card",
          "description": "Move a card to backlog, todo, doing or done. Board gates apply (done needs evidence); a refusal is returned as the board wrote it.",
@@ -1573,6 +1575,11 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             if !sess.is_empty() {
                 body["session"] = json!(sess);
             }
+            match card_type_arg(args) {
+                Ok(Some(t)) => body["type"] = json!(t),
+                Ok(None) => {}
+                Err(why) => return tool_err(&why),
+            }
             let (code, v) = local(state, who, g, reqwest::Method::POST, "/api/board", Some(body)).await;
             let created = code == 201 || v.get("card_created").and_then(Value::as_bool) == Some(true);
             tool_result(json!({"status": code, "created": created,
@@ -1693,6 +1700,34 @@ fn answer_patch(member: Option<&str>, grant: &str, answer: &str, status: &str) -
 fn added_via(member: Option<&str>, grant: &str) -> String {
     let by = member.map(|e| format!(", member:{e}")).unwrap_or_default();
     format!("(added via the MCP connection, grant {grant}{by})")
+}
+
+/// The card types a connection may file. `code` is the board's default; the
+/// rest are the kinds of work that close without a merged change. The board's
+/// other types (epic, watch, tripwire, decision, escalation, blocker) are
+/// structure or asks, not a request to a worker, so they stay with the
+/// dashboard and the CLI. One list feeds the schema and the check.
+const ADD_CARD_TYPES: [&str; 6] = ["code", "chore", "investigation", "doc", "research", "ops"];
+
+/// The `type` argument of `add_card`. `None` when it was not given: the tool
+/// then sends no type and the board files the card as `code`, as before.
+/// Anything outside `ADD_CARD_TYPES` is refused here, before any call, so a
+/// typo never becomes a `code` card by accident. Pure so the test pins it.
+fn card_type_arg(args: &Value) -> Result<Option<String>, String> {
+    let refusal = || format!("type must be one of: {}", ADD_CARD_TYPES.join(", "));
+    let t = match args.get("type") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(t)) => t.trim().to_lowercase(),
+        Some(_) => return Err(refusal()),
+    };
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if ADD_CARD_TYPES.contains(&t.as_str()) {
+        Ok(Some(t))
+    } else {
+        Err(refusal())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2498,5 +2533,44 @@ mod add_card_tests {
     #[test]
     fn an_owner_grant_leaves_no_member_on_the_footer() {
         assert_eq!(added_via(None, "cg-2"), "(added via the MCP connection, grant cg-2)");
+    }
+
+    /// A card with no code change says so when it is filed, so the board
+    /// gives it gates it can pass.
+    #[test]
+    fn a_card_type_a_connection_may_file_is_passed_on() {
+        assert_eq!(card_type_arg(&json!({"type": "chore"})), Ok(Some("chore".to_string())));
+        assert_eq!(card_type_arg(&json!({"type": " Investigation "})), Ok(Some("investigation".to_string())));
+    }
+
+    /// No type means no type is sent: the board keeps its own default.
+    #[test]
+    fn no_card_type_sends_none() {
+        assert_eq!(card_type_arg(&json!({"title": "x"})), Ok(None));
+        assert_eq!(card_type_arg(&json!({"type": null})), Ok(None));
+        assert_eq!(card_type_arg(&json!({"type": "  "})), Ok(None));
+    }
+
+    /// A typo, a type that is structure rather than a request, or a value
+    /// that is not text is refused with the list, never filed as `code`.
+    #[test]
+    fn any_other_card_type_is_refused_with_the_list() {
+        for bad in [json!("epic"), json!("watch"), json!("decision"), json!("bug"), json!(7), json!(["chore"])] {
+            let refused = card_type_arg(&json!({"type": bad})).unwrap_err();
+            assert_eq!(refused, "type must be one of: code, chore, investigation, doc, research, ops");
+        }
+    }
+
+    /// The schema offers exactly the types the check accepts, and the board
+    /// knows every one of them.
+    #[test]
+    fn the_schema_and_the_check_share_one_list_of_types() {
+        let defs = tool_defs();
+        let add = defs.as_array().unwrap().iter().find(|t| t["name"] == "add_card").expect("add_card listed");
+        assert_eq!(add["inputSchema"]["properties"]["type"]["enum"], json!(ADD_CARD_TYPES));
+        assert_eq!(add["inputSchema"]["required"], json!(["title"]), "type stays optional");
+        for t in ADD_CARD_TYPES {
+            assert!(crate::db::board_store::KNOWN_TYPES.contains(&t), "the board does not know {t}");
+        }
     }
 }
