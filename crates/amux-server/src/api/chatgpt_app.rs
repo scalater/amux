@@ -1568,8 +1568,7 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             let st = match s("status").as_str() { "backlog" => "backlog", _ => "todo" };
             let mut body = json!({"title": title.chars().take(300).collect::<String>(), "status": st});
             let desc = s("desc");
-            let by = member.map(|e| format!(", member:{e}")).unwrap_or_default();
-            body["desc"] = json!(format!("{}{}(added from ChatGPT, grant {g}{by})", desc, if desc.is_empty() { "" } else { "\n\n" }));
+            body["desc"] = json!(format!("{}{}{}", desc, if desc.is_empty() { "" } else { "\n\n" }, added_via(member, g)));
             let sess = s("session");
             if !sess.is_empty() {
                 body["session"] = json!(sess);
@@ -1682,6 +1681,18 @@ fn answer_patch(member: Option<&str>, grant: &str, answer: &str, status: &str) -
         "status": status,
         "authorized_by": format!("{by} (answer_card)"),
     })
+}
+
+/// The footer `add_card` leaves on a card's description: which connection
+/// filed it and, for a member's grant, as whom. It names the connection and
+/// not a product, as `answer_patch` does: a grant can belong to any MCP client
+/// the operator allows, so a fixed "ChatGPT" was wrong on every card filed
+/// from another client. The grant id is what ties the card to its client: the
+/// owner's connection list (`db_list`) returns each grant with its client
+/// name. Pure so the test pins the wording.
+fn added_via(member: Option<&str>, grant: &str) -> String {
+    let by = member.map(|e| format!(", member:{e}")).unwrap_or_default();
+    format!("(added via the MCP connection, grant {grant}{by})")
 }
 
 // ---------------------------------------------------------------------------
@@ -2467,5 +2478,25 @@ mod answer_card_tests {
         assert!(!valid_card_id(""));
         assert!(!valid_card_id("../org/members"));
         assert!(!valid_card_id("A-1?status=done"));
+    }
+}
+
+#[cfg(test)]
+mod add_card_tests {
+    //! What `add_card` writes on the card it files.
+    use super::*;
+
+    /// A card filed over a member's grant says which connection filed it and
+    /// as whom. It names no product: the client can be any MCP client.
+    #[test]
+    fn the_card_footer_names_the_connection_and_the_member() {
+        let footer = added_via(Some("ana@example.test"), "cg-1");
+        assert_eq!(footer, "(added via the MCP connection, grant cg-1, member:ana@example.test)");
+        assert!(!footer.contains("ChatGPT"), "{footer}");
+    }
+
+    #[test]
+    fn an_owner_grant_leaves_no_member_on_the_footer() {
+        assert_eq!(added_via(None, "cg-2"), "(added via the MCP connection, grant cg-2)");
     }
 }
