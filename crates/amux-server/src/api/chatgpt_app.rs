@@ -1328,10 +1328,14 @@ pub(crate) fn tool_defs() -> Value {
                 "description": "What must be true for the work to be accepted, one criterion per item. Stored in the card's own field, which the worker is shown with the card. A card filed with criteria is always a new card: amux does not fold it into a similar existing one."}}},
          "annotations": rw},
         {"name": "update_card_status", "title": "Move a board card",
-         "description": "Move a card to backlog, todo, doing or done. Board gates apply (done needs evidence); a refusal is returned as the board wrote it.",
+         "description": "Move a card to backlog, todo, doing or done. doing and done have a gate: criteria that must be true first, and done also needs evidence. If the gate is not confirmed the move is refused and needs_confirmation lists the exact criteria; check each one, then call again with the true ones in gate_checked.",
          "inputSchema": {"type": "object", "required": ["id", "status"], "properties": {
             "id": {"type": "string"}, "status": {"type": "string", "enum": ["backlog", "todo", "doing", "done"]},
-            "evidence": {"type": "string", "maxLength": 4000}}},
+            "evidence": {"type": "string", "maxLength": 4000,
+                "description": "Needed for done: what was run or produced. Name something checkable (a command in backticks, a file path, a URL, a commit or #PR), or write `none: <reason>` when the work produced no artifact."},
+            "gate_checked": {"type": "array", "maxItems": MAX_GATE_CHECKED,
+                "items": {"type": "string", "maxLength": MAX_GATE_CRITERION_CHARS},
+                "description": "The gate criteria you confirm are true for this move, word for word as needs_confirmation lists them. All of them are needed. Never confirm one that is not true or that you have not checked: leave it out and tell the person."}}},
          "annotations": rw},
         {"name": "answer_card", "title": "Answer a needs-you card",
          "description": "Answer the question a needs-you card asks. The answer is recorded on the card as yours (the person who approved this connection) and the card goes back to the queue (todo, or backlog when todo is full) so its worker picks it up.",
@@ -1598,6 +1602,7 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             let created = code == 201 || v.get("card_created").and_then(Value::as_bool) == Some(true);
             tool_result(json!({"status": code, "created": created,
                 "meaning": if created { "a new card" } else if (200..300).contains(&code) { "amux folded this into an existing card" } else { "refused" },
+                "gate_note": "response.gate holds only criteria set on this card; empty means its type's usual criteria apply when it moves to doing or done, and update_card_status lists them.",
                 "response": v}), !(200..300).contains(&code))
         }
         "update_card_status" => {
@@ -1610,9 +1615,14 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
             if !ev.is_empty() {
                 body["evidence"] = json!(ev);
             }
+            match gate_checked_arg(args) {
+                Ok(Some(checked)) => body["gate_checked"] = json!(checked),
+                Ok(None) => {}
+                Err(why) => return tool_err(&why),
+            }
             let (code, v) = local(state, who, g, reqwest::Method::PATCH, &format!("/api/board/{id}"), Some(body)).await;
             if !(200..300).contains(&code) {
-                return tool_result(json!({"status": code, "refused_by_board": v}), true);
+                return tool_result(move_refusal(code, v), true);
             }
             // Read back: a 2xx is not proof the status is what was asked.
             let (_, after) = local(state, who, g, reqwest::Method::GET, &format!("/api/board/{id}"), None).await;
@@ -1762,35 +1772,70 @@ fn card_type_arg(args: &Value) -> Result<Option<String>, String> {
 const MAX_CRITERIA: usize = 20;
 const MAX_CRITERION_CHARS: usize = 500;
 
-/// The `acceptance_criteria` argument of `add_card`: a list of strings, one
-/// per criterion. Entries are trimmed and blank ones dropped. `None` when it
-/// was not given or nothing is left: the tool then sends no criteria and the
-/// card's field stays empty, as before. Any other shape, a list over the
-/// limit, or a criterion over the limit is refused here, before any call: a
-/// criterion cut short would say something its author did not. Pure so the
-/// test pins it.
+/// The `acceptance_criteria` argument of `add_card`: one criterion per entry.
+/// `None` sends no criteria and the card's field stays empty, as before.
 fn criteria_arg(args: &Value) -> Result<Option<Vec<String>>, String> {
-    let shape = || "acceptance_criteria must be a list of strings, one criterion per item".to_string();
-    let items = match args.get("acceptance_criteria") {
+    list_arg(args, "acceptance_criteria", "acceptance criterion", MAX_CRITERIA, MAX_CRITERION_CHARS)
+}
+
+/// Limits on `update_card_status`'s `gate_checked`. Wider than a card's own
+/// criteria: a worker or a group can have a gate of its own, written by the
+/// owner, and it must be possible to confirm it word for word.
+const MAX_GATE_CHECKED: usize = 50;
+const MAX_GATE_CRITERION_CHARS: usize = 2000;
+
+/// The `gate_checked` argument of `update_card_status`. `None` confirms
+/// nothing: the board then refuses a gated move and names its criteria. The
+/// board's shortcuts (`gate_ack`, `force`) are not offered to a connection:
+/// each criterion is confirmed by name or the card does not move.
+fn gate_checked_arg(args: &Value) -> Result<Option<Vec<String>>, String> {
+    list_arg(args, "gate_checked", "gate criterion", MAX_GATE_CHECKED, MAX_GATE_CRITERION_CHARS)
+}
+
+/// A refused move, as the tool reports it: the board's own words, plus, when
+/// a gate is what stopped it, the criteria still to confirm and how. Only the
+/// missing ones when some were confirmed. Pure so the test pins the shape.
+fn move_refusal(code: u16, board: Value) -> Value {
+    let pending = board.get("missing").or_else(|| board.get("gate")).filter(|g| g.as_array().is_some_and(|a| !a.is_empty())).cloned();
+    let gate = board.get("gate").cloned();
+    let mut out = json!({"status": code, "refused_by_board": board});
+    if let Some(pending) = pending {
+        out["needs_confirmation"] = pending;
+        out["how_to_confirm"] = json!({
+            "what": "Check each criterion in needs_confirmation. If all are true, call update_card_status again with every criterion of the gate in gate_checked. If one is not true, do not confirm it: finish the work or tell the person.",
+            "gate": gate,
+        });
+    }
+    out
+}
+
+/// A tool argument that is a list of strings. Entries are trimmed and blank
+/// ones dropped. `None` when it was not given or nothing is left. Any other
+/// shape, a list over the limit, or an entry over the limit is refused here,
+/// before any call: text cut short would say something its author did not.
+/// Pure so the tests pin it.
+fn list_arg(args: &Value, key: &str, one: &str, max_items: usize, max_chars: usize) -> Result<Option<Vec<String>>, String> {
+    let shape = || format!("{key} must be a list of strings, one criterion per item");
+    let items = match args.get(key) {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(items)) => items,
         Some(_) => return Err(shape()),
     };
-    let mut criteria = Vec::new();
+    let mut out = Vec::new();
     for item in items {
         let text = item.as_str().ok_or_else(shape)?.trim();
         if text.is_empty() {
             continue;
         }
-        if text.chars().count() > MAX_CRITERION_CHARS {
-            return Err(format!("each acceptance criterion takes at most {MAX_CRITERION_CHARS} characters"));
+        if text.chars().count() > max_chars {
+            return Err(format!("each {one} takes at most {max_chars} characters"));
         }
-        criteria.push(text.to_string());
+        out.push(text.to_string());
     }
-    if criteria.len() > MAX_CRITERIA {
-        return Err(format!("acceptance_criteria takes at most {MAX_CRITERIA} items"));
+    if out.len() > max_items {
+        return Err(format!("{key} takes at most {max_items} items"));
     }
-    Ok(if criteria.is_empty() { None } else { Some(criteria) })
+    Ok(if out.is_empty() { None } else { Some(out) })
 }
 
 // ---------------------------------------------------------------------------
@@ -2729,5 +2774,64 @@ mod add_card_tests {
         assert_eq!(criteria["maxItems"], json!(MAX_CRITERIA));
         assert_eq!(criteria["items"], json!({"type": "string", "maxLength": MAX_CRITERION_CHARS}));
         assert_eq!(add["inputSchema"]["required"], json!(["title"]), "criteria stay optional");
+    }
+}
+
+#[cfg(test)]
+mod move_card_tests {
+    //! What `update_card_status` sends to confirm a gate, and what it answers
+    //! when the board refuses.
+    use super::*;
+
+    #[test]
+    fn confirmed_criteria_are_passed_on_and_none_confirms_nothing() {
+        let args = json!({"gate_checked": [" Scope is clear ", "", "Has an owner"]});
+        assert_eq!(gate_checked_arg(&args), Ok(Some(vec!["Scope is clear".to_string(), "Has an owner".to_string()])));
+        for none in [json!({}), json!({"gate_checked": null}), json!({"gate_checked": []}), json!({"gate_checked": [" "]})] {
+            assert_eq!(gate_checked_arg(&none), Ok(None));
+        }
+    }
+
+    /// `true` is how a caller would try to confirm everything at once.
+    #[test]
+    fn a_blanket_confirmation_is_refused() {
+        for bad in [json!(true), json!("Has an owner"), json!([true])] {
+            assert_eq!(
+                gate_checked_arg(&json!({"gate_checked": bad})).unwrap_err(),
+                "gate_checked must be a list of strings, one criterion per item"
+            );
+        }
+    }
+
+    /// The tool offers the named confirmation and none of the board's ways
+    /// around a gate.
+    #[test]
+    fn the_tool_offers_no_way_around_a_gate() {
+        let defs = tool_defs();
+        let tool = defs.as_array().unwrap().iter().find(|t| t["name"] == "update_card_status").expect("listed");
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("gate_checked"));
+        for shortcut in ["gate_ack", "force", "reason", "gate"] {
+            assert!(!props.contains_key(shortcut), "{shortcut}");
+        }
+        assert_eq!(tool["inputSchema"]["required"], json!(["id", "status"]), "gate_checked stays optional");
+    }
+
+    #[test]
+    fn a_gate_refusal_lists_what_to_confirm() {
+        let all = move_refusal(409, json!({"error": "gate not acknowledged", "gate": ["A", "B"]}));
+        assert_eq!(all["needs_confirmation"], json!(["A", "B"]));
+        assert_eq!(all["refused_by_board"]["error"], "gate not acknowledged");
+        let some = move_refusal(409, json!({"gate": ["A", "B"], "missing": ["B"]}));
+        assert_eq!(some["needs_confirmation"], json!(["B"]));
+        assert_eq!(some["how_to_confirm"]["gate"], json!(["A", "B"]), "the retry needs all of them");
+    }
+
+    /// Any other refusal (no evidence, unknown card) asks for nothing.
+    #[test]
+    fn another_refusal_asks_for_no_confirmation() {
+        for v in [json!({"error": "not found"}), json!({"error": "evidence", "gate": []})] {
+            assert!(move_refusal(409, v).get("needs_confirmation").is_none());
+        }
     }
 }
