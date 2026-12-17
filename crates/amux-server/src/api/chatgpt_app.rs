@@ -1316,7 +1316,10 @@ pub(crate) fn tool_defs() -> Value {
             "session": {"type": "string", "description": "Worker that owns the card"},
             "status": {"type": "string", "enum": ["backlog", "todo"]},
             "type": {"type": "string", "enum": ADD_CARD_TYPES,
-                "description": "Kind of work (default code). The board derives the card's gates from it: a code card needs a merged change to close. Use chore, investigation, doc, research or ops for work with no code change."}}},
+                "description": "Kind of work (default code). The board derives the card's gates from it: a code card needs a merged change to close. Use chore, investigation, doc, research or ops for work with no code change."},
+            "acceptance_criteria": {"type": "array", "maxItems": MAX_CRITERIA,
+                "items": {"type": "string", "maxLength": MAX_CRITERION_CHARS},
+                "description": "What must be true for the work to be accepted, one criterion per item. Stored in the card's own field, which the worker is shown with the card. A card filed with criteria is always a new card: amux does not fold it into a similar existing one."}}},
          "annotations": rw},
         {"name": "update_card_status", "title": "Move a board card",
          "description": "Move a card to backlog, todo, doing or done. Board gates apply (done needs evidence); a refusal is returned as the board wrote it.",
@@ -1580,6 +1583,11 @@ async fn call_tool(state: &AppState, b: &Bearer, _base: &str, name: &str, args: 
                 Ok(None) => {}
                 Err(why) => return tool_err(&why),
             }
+            match criteria_arg(args) {
+                Ok(Some(criteria)) => body["acceptance_criteria"] = json!(criteria),
+                Ok(None) => {}
+                Err(why) => return tool_err(&why),
+            }
             let (code, v) = local(state, who, g, reqwest::Method::POST, "/api/board", Some(body)).await;
             let created = code == 201 || v.get("card_created").and_then(Value::as_bool) == Some(true);
             tool_result(json!({"status": code, "created": created,
@@ -1728,6 +1736,42 @@ fn card_type_arg(args: &Value) -> Result<Option<String>, String> {
     } else {
         Err(refusal())
     }
+}
+
+/// Limits on `add_card`'s `acceptance_criteria`: room for a real card, and a
+/// bound on what one call can write. The schema states the same two numbers.
+const MAX_CRITERIA: usize = 20;
+const MAX_CRITERION_CHARS: usize = 500;
+
+/// The `acceptance_criteria` argument of `add_card`: a list of strings, one
+/// per criterion. Entries are trimmed and blank ones dropped. `None` when it
+/// was not given or nothing is left: the tool then sends no criteria and the
+/// card's field stays empty, as before. Any other shape, a list over the
+/// limit, or a criterion over the limit is refused here, before any call: a
+/// criterion cut short would say something its author did not. Pure so the
+/// test pins it.
+fn criteria_arg(args: &Value) -> Result<Option<Vec<String>>, String> {
+    let shape = || "acceptance_criteria must be a list of strings, one criterion per item".to_string();
+    let items = match args.get("acceptance_criteria") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(shape()),
+    };
+    let mut criteria = Vec::new();
+    for item in items {
+        let text = item.as_str().ok_or_else(shape)?.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.chars().count() > MAX_CRITERION_CHARS {
+            return Err(format!("each acceptance criterion takes at most {MAX_CRITERION_CHARS} characters"));
+        }
+        criteria.push(text.to_string());
+    }
+    if criteria.len() > MAX_CRITERIA {
+        return Err(format!("acceptance_criteria takes at most {MAX_CRITERIA} items"));
+    }
+    Ok(if criteria.is_empty() { None } else { Some(criteria) })
 }
 
 // ---------------------------------------------------------------------------
@@ -2572,5 +2616,69 @@ mod add_card_tests {
         for t in ADD_CARD_TYPES {
             assert!(crate::db::board_store::KNOWN_TYPES.contains(&t), "the board does not know {t}");
         }
+    }
+
+    /// The person's criteria reach the card as a list, one entry each,
+    /// trimmed, with blank entries dropped.
+    #[test]
+    fn acceptance_criteria_are_passed_on_as_a_trimmed_list() {
+        let args = json!({"acceptance_criteria": [" The tests pass ", "", "No other file changes", "   "]});
+        assert_eq!(
+            criteria_arg(&args),
+            Ok(Some(vec!["The tests pass".to_string(), "No other file changes".to_string()]))
+        );
+    }
+
+    /// No criteria, or only blank ones, sends none: the card's field stays
+    /// empty and the board's duplicate check still runs.
+    #[test]
+    fn no_acceptance_criteria_sends_none() {
+        assert_eq!(criteria_arg(&json!({"title": "x"})), Ok(None));
+        assert_eq!(criteria_arg(&json!({"acceptance_criteria": null})), Ok(None));
+        assert_eq!(criteria_arg(&json!({"acceptance_criteria": []})), Ok(None));
+        assert_eq!(criteria_arg(&json!({"acceptance_criteria": ["", "  "]})), Ok(None));
+    }
+
+    /// Anything that is not a list of strings is refused, never guessed at.
+    #[test]
+    fn acceptance_criteria_of_another_shape_are_refused() {
+        for bad in [json!("one long string"), json!(3), json!({"a": "b"}), json!(["ok", 2]), json!([["nested"]])] {
+            let refused = criteria_arg(&json!({"acceptance_criteria": bad})).unwrap_err();
+            assert_eq!(refused, "acceptance_criteria must be a list of strings, one criterion per item");
+        }
+    }
+
+    /// The limits hold at the edge: the largest list and the longest
+    /// criterion pass, one more of either is refused. Length counts
+    /// characters, not bytes.
+    #[test]
+    fn acceptance_criteria_over_a_limit_are_refused_not_cut() {
+        let full: Vec<String> = (0..MAX_CRITERIA).map(|i| format!("criterion {i}")).collect();
+        assert_eq!(criteria_arg(&json!({"acceptance_criteria": full})).unwrap().unwrap().len(), MAX_CRITERIA);
+        let over: Vec<String> = (0..=MAX_CRITERIA).map(|i| format!("criterion {i}")).collect();
+        assert_eq!(
+            criteria_arg(&json!({"acceptance_criteria": over})).unwrap_err(),
+            "acceptance_criteria takes at most 20 items"
+        );
+        let longest = "é".repeat(MAX_CRITERION_CHARS);
+        assert_eq!(criteria_arg(&json!({"acceptance_criteria": [longest.clone()]})), Ok(Some(vec![longest])));
+        let too_long = "é".repeat(MAX_CRITERION_CHARS + 1);
+        assert_eq!(
+            criteria_arg(&json!({"acceptance_criteria": [too_long]})).unwrap_err(),
+            "each acceptance criterion takes at most 500 characters"
+        );
+    }
+
+    /// The schema states the limits the check enforces and keeps the
+    /// argument optional.
+    #[test]
+    fn the_schema_states_the_limits_the_check_enforces() {
+        let defs = tool_defs();
+        let add = defs.as_array().unwrap().iter().find(|t| t["name"] == "add_card").expect("add_card listed");
+        let criteria = &add["inputSchema"]["properties"]["acceptance_criteria"];
+        assert_eq!(criteria["type"], "array");
+        assert_eq!(criteria["maxItems"], json!(MAX_CRITERIA));
+        assert_eq!(criteria["items"], json!({"type": "string", "maxLength": MAX_CRITERION_CHARS}));
+        assert_eq!(add["inputSchema"]["required"], json!(["title"]), "criteria stay optional");
     }
 }
